@@ -17,7 +17,10 @@
       "already_configured": "Apparaat is reeds ingesteld.",
       "no_printers": "Geen niet-ingestelde printers gevonden in het account.",
       "cloudflare": "Cloudflare heeft de verbindingspoging geblokkeerd.",
-      "curl_unavailable": "curl_cffi-library is niet beschikbaar."
+      "curl_unavailable": "curl_cffi-library is niet beschikbaar.",
+      "no_working_credentials": "Er zijn geen werkende Bambu Cloud-printergegevens beschikbaar voor dit account.",
+      "reconfigure_not_supported": "Alleen MakerWorld-accountgegevens kunnen op deze manier opnieuw worden geconfigureerd.",
+      "reconfigure_successful": "MakerWorld-inloggegevens bijgewerkt."
     },
     "error": {
       "cannot_connect": "Verbinding mislukt. Controleer de logingegevens.",
@@ -84,7 +87,9 @@
             "description": "Deze opties zijn alleen nodig als u een niet-standaardinstelling hebt.",
             "data": {
               "disable_ssl_verify": "Schakel SSL -verificatie uit",
-              "enable_firmware_update": "Ondersteuning van firmware -updates inschakelen"
+              "enable_firmware_update": "Ondersteuning van firmware -updates inschakelen",
+              "enable_filament_inventory": "Schakel filamentinventaris in (Filament Manager, vereist Bambu Cloud)",
+              "filament_inventory_interval": "Vernieuwingsinterval voor filamentinventaris (minuten):"
             }
           }
         }
@@ -106,9 +111,18 @@
             "description": "Deze opties zijn alleen nodig als u een niet-standaardinstelling hebt.",
             "data": {
               "disable_ssl_verify": "Schakel SSL -verificatie uit",
-              "enable_firmware_update": "Ondersteuning van firmware -updates inschakelen"
+              "enable_firmware_update": "Ondersteuning van firmware -updates inschakelen",
+              "enable_filament_inventory": "Schakel filamentinventaris in (Filament Manager, vereist Bambu Cloud)",
+              "filament_inventory_interval": "Vernieuwingsinterval voor filamentinventaris (minuten):"
             }
           }
+        }
+      },
+      "makerworld": {
+        "title": "MakerWorld-account",
+        "description": "Gebruik werkende Bambu Cloud-inloggegevens van een bestaand printeritem. Er is geen extra login vereist.",
+        "data": {
+          "username": "Bambu-account:"
         }
       }
     }
@@ -116,7 +130,9 @@
   "options": {
     "abort": {
       "cloudflare": "Cloudflare heeft de verbindingspoging geblokkeerd.",
-      "curl_unavailable": "curl_cffi-library is niet beschikbaar."
+      "curl_unavailable": "curl_cffi-library is niet beschikbaar.",
+      "no_working_credentials": "Er zijn geen werkende Bambu Cloud-printergegevens beschikbaar voor dit account.",
+      "no_ams": "Er is nog geen AMS geïdentificeerd op deze printer. Wacht tot de printer verbinding heeft gemaakt en de AMS-eenheden heeft gerapporteerd en probeer het vervolgens opnieuw."
     },
     "error": {
       "cannot_connect": "Verbinden mislukt",
@@ -179,7 +195,9 @@
             "description": "Deze geavanceerde opties zijn vroege of risicovolle functionaliteit. Lees de documentatie en gebruik ze op eigen risico.",
             "data": {
               "disable_ssl_verify": "Schakel SSL -verificatie uit",
-              "enable_firmware_update": "Ondersteuning van firmware -updates inschakelen"
+              "enable_firmware_update": "Ondersteuning van firmware -updates inschakelen",
+              "enable_filament_inventory": "Schakel filamentinventaris in (Filament Manager, vereist Bambu Cloud)",
+              "filament_inventory_interval": "Vernieuwingsinterval voor filamentinventaris (minuten):"
             }
           }
         }
@@ -200,9 +218,23 @@
             "description": "Deze geavanceerde opties zijn vroege of risicovolle functionaliteit. Lees de documentatie en gebruik ze op eigen risico.",
             "data": {
               "disable_ssl_verify": "Schakel SSL -verificatie uit",
-              "enable_firmware_update": "Ondersteuning van firmware -updates inschakelen"
+              "enable_firmware_update": "Ondersteuning van firmware -updates inschakelen",
+              "enable_filament_inventory": "Schakel filamentinventaris in (Filament Manager, vereist Bambu Cloud)",
+              "filament_inventory_interval": "Vernieuwingsinterval voor filamentinventaris (minuten):"
             }
           }
+        }
+      },
+      "ams_heater": {
+        "title": "Externe AMS verwarming of droger",
+        "description": "Add-on AMS-verwarmers en -drogers zoals de SUNLU AMS Heater en EIBOS Series X (Dyas/Tetras) hebben geen netwerkverbinding, dus Home Assistant bestuurt er één door de slimme stekker te schakelen waarmee deze wordt gevoed.\n\nKies die stekker voor elke AMS waarop een verwarming is gemonteerd, of laat hem leeg. Elke gekoppelde AMS krijgt de droogmodus van de verwarming, het verwarmingsvermogen, de vochtigheidsdrempel, de temperatuuruitschakeling en de looptijdlimieten.\n\nStel de verwarming of droger zelf zo in dat deze begint te verwarmen wanneer deze aanstaat, zodat het schakelen van de stekker daadwerkelijk begint met drogen."
+      },
+      "makerworld": {
+        "title": "MakerWorld-account",
+        "description": "Gebruik werkende Bambu Cloud-inloggegevens van een bestaand printeritem. Er is geen extra login vereist.",
+        "data": {
+          "username": "Bambu-account:",
+          "credential_source": "Bambu-account:"
         }
       }
     }
@@ -244,6 +276,15 @@
       },
       "hybrid_mode_blocks_control": {
         "name": "Hybride MQTT blokkeert de controle"
+      },
+      "left_extruder_filament_state": {
+        "name": "Linker extruderfilament"
+      },
+      "right_extruder_filament_state": {
+        "name": "Rechter extruderfilament"
+      },
+      "top_cover_open": {
+        "name": "Bovenklep"
       }
     },
     "button": {
@@ -270,6 +311,12 @@
       },
       "buzzer_beeping": {
         "name": "Zoemer - piepend"
+      },
+      "hotend_rack_raise": {
+        "name": "Breng het rek omhoog"
+      },
+      "hotend_rack_lower": {
+        "name": "Onderste rek"
       }
     },
     "fan": {
@@ -284,6 +331,31 @@
       },
       "secondary_aux_fan": {
         "name": "Secundaire hulpventilator"
+      },
+      "part_fan": {
+        "name": "Gedeeltelijk ventilator"
+      },
+      "left_aux_fan": {
+        "name": "Linker aux-ventilator"
+      },
+      "right_aux_fan": {
+        "name": "Rechter aux-ventilator"
+      },
+      "exhaust_fan": {
+        "name": "Afzuigventilator"
+      },
+      "air_purifier": {
+        "name": "Luchtreiniger",
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "auto": "Auto",
+              "silent": "Stil",
+              "standard": "Standaard",
+              "max": "Max"
+            }
+          }
+        }
       }
     },
     "image": {
@@ -317,6 +389,18 @@
       },
       "target_chamber_temperature": {
         "name": "Doeltemperatuur kamer"
+      },
+      "ams_heater_humidity_on": {
+        "name": "Inschakelvochtigheid verwarming"
+      },
+      "ams_heater_humidity_off": {
+        "name": "Verwarming uitschakelvochtigheid"
+      },
+      "ams_heater_max_temperature": {
+        "name": "Uitschakeling verwarmingstemperatuur"
+      },
+      "ams_heater_max_runtime": {
+        "name": "Maximale looptijd verwarming"
       }
     },
     "select": {
@@ -475,7 +559,8 @@
           "build_plate_alignment_detection": "Detectie van uitlijning van bouwplaten",
           "heatbed_surface_foreign_object_detection": "Detectie van vreemde voorwerpen op het verwarmingsbedoppervlak",
           "heatbed_underside_foreign_object_detection": "Detectie van vreemde voorwerpen aan de onderkant van het verwarmingsbed",
-          "pre_extrusion_before_printing": "Pre-extrusie vóór het afdrukken"
+          "pre_extrusion_before_printing": "Pre-extrusie vóór het afdrukken",
+          "heatbed_stabilizing": "Stabiliserend verwarmingsbed"
         }
       },
       "print_progress": {
@@ -739,7 +824,8 @@
           "missing": "Ontbrekend",
           "normal": "Normaal",
           "abnormal": "Abnormaal",
-          "readonly": "Alleen lezen"
+          "readonly": "Alleen lezen",
+          "not_applicable": "Niet van toepassing"
         }
       },
       "left_nozzle_diameter": {
@@ -880,6 +966,256 @@
       },
       "hotend_rack_hotend_used_time": {
         "name": "Hotend {hotend_id} gebruikte tijd"
+      },
+      "makerworld_boosts_received": {
+        "name": "Boosts ontvangen"
+      },
+      "makerworld_prints_total": {
+        "name": "Afdrukken incl. profielen afdrukken"
+      },
+      "makerworld_downloads_total": {
+        "name": "Downloaden incl. profielen afdrukken"
+      },
+      "makerworld_points": {
+        "name": "Punten"
+      },
+      "makerworld_points_earned": {
+        "name": "Punten verdiend"
+      },
+      "makerworld_points_spent": {
+        "name": "Punten besteed"
+      },
+      "makerworld_points_exclusive": {
+        "name": "Exclusieve punten"
+      },
+      "makerworld_boost_tokens": {
+        "name": "Boost-tokens"
+      },
+      "makerworld_boosts_used": {
+        "name": "Boosts gebruikt"
+      },
+      "makerworld_boosts_expired": {
+        "name": "Boosts zijn verlopen"
+      },
+      "makerworld_downloads": {
+        "name": "Downloads"
+      },
+      "makerworld_instance_downloads": {
+        "name": "Profieldownloads afdrukken"
+      },
+      "makerworld_prints": {
+        "name": "Afdrukken"
+      },
+      "makerworld_instance_prints": {
+        "name": "Profielafdrukken afdrukken"
+      },
+      "makerworld_designs": {
+        "name": "Gepubliceerde modellen"
+      },
+      "makerworld_likes": {
+        "name": "Vind ik leuk"
+      },
+      "makerworld_collections": {
+        "name": "Verzamelt"
+      },
+      "makerworld_followers": {
+        "name": "Volgers"
+      },
+      "makerworld_following": {
+        "name": "Volgende"
+      },
+      "makerworld_level": {
+        "name": "Niveau"
+      },
+      "active_nozzle": {
+        "name": "Actief mondstuk",
+        "state": {
+          "left": "Links",
+          "right": "Rechts"
+        }
+      },
+      "ams_status": {
+        "name": "Status",
+        "state": {
+          "idle": "Inactief",
+          "changing_filament": "Wisselend filament",
+          "heating_nozzle": "Verwarmingsmondstuk",
+          "cutting_filament": "Filament snijden",
+          "pulling_back_filament": "Het terugtrekken van de huidige gloeidraad",
+          "pushing_new_filament": "Nieuw filament duwen",
+          "purging_old_filament": "Oud filament verwijderen",
+          "checking_position": "Positie van filament controleren",
+          "rfid_identifying": "RFID identificeren",
+          "filament_loaded": "Filament geladen",
+          "calibration": "Kalibratie",
+          "cold_pull": "Koude trek",
+          "self_check": "Zelfcontrole",
+          "debug": "Foutopsporing",
+          "unknown": "Onbekend"
+        }
+      },
+      "track_switch_input": {
+        "name": "Spoorschakelaaringang {input_number}",
+        "state": {
+          "left": "Linker mondstuk",
+          "right": "Rechter mondstuk",
+          "empty": "Leeg"
+        }
+      },
+      "connected_nozzle": {
+        "name": "Aangesloten mondstuk",
+        "state": {
+          "left": "Links",
+          "right": "Rechts",
+          "track_switch": "Baanschakelaar"
+        }
+      },
+      "part_fan_speed": {
+        "name": "Gedeeltelijke ventilatorsnelheid"
+      },
+      "left_aux_fan_speed": {
+        "name": "Snelheid aux-ventilator links"
+      },
+      "right_aux_fan_speed": {
+        "name": "Snelheid aux-ventilator rechts"
+      },
+      "exhaust_fan_speed": {
+        "name": "Snelheid uitlaatventilator"
+      },
+      "external_storage_connection": {
+        "name": "Externe opslagverbinding",
+        "state": {
+          "connected": "Aangesloten",
+          "disconnected": "Verbinding verbroken"
+        }
+      },
+      "external_storage_total": {
+        "name": "Totaal externe opslag"
+      },
+      "external_storage_used": {
+        "name": "Externe opslag gebruikt"
+      },
+      "external_storage_free": {
+        "name": "Externe opslag gratis"
+      },
+      "zone_temperature": {
+        "name": "Zone {zone_number} temperatuur",
+        "state_attributes": {
+          "zone": {
+            "name": "Zone"
+          },
+          "zone_id": {
+            "name": "Zone-ID"
+          },
+          "slots": {
+            "name": "Slots"
+          },
+          "dry_setting": {
+            "name": "Drooginstelling"
+          }
+        }
+      },
+      "zone_humidity": {
+        "name": "Zone {zone_number} vochtigheid",
+        "state_attributes": {
+          "zone": {
+            "name": "Zone"
+          },
+          "zone_id": {
+            "name": "Zone-ID"
+          },
+          "slots": {
+            "name": "Slots"
+          },
+          "dry_setting": {
+            "name": "Drooginstelling"
+          }
+        }
+      },
+      "air_purifier_pm25": {
+        "name": "PM2,5"
+      },
+      "air_purifier_fan_speed": {
+        "name": "Snelheid ventilator"
+      },
+      "hotend_rack_swaptek_holder_position": {
+        "name": "Swaptek-positie (onbewerkt)"
+      },
+      "hotend_rack_swaptek_holder_state": {
+        "name": "Swaptek-status (onbewerkt)"
+      },
+      "hotend_rack_printtool": {
+        "name": "PrintTool {tool_number}",
+        "state": {
+          "mounted": "Gemonteerd",
+          "docked": "Aangemeerd",
+          "empty": "Leeg"
+        },
+        "state_attributes": {
+          "tool": {
+            "name": "Hulpmiddel"
+          },
+          "filament_diameter": {
+            "name": "Diameter van de filamenten"
+          },
+          "filament_name": {
+            "name": "Naam van het filament"
+          },
+          "filament_type": {
+            "name": "Type filament"
+          },
+          "remaining_weight_g": {
+            "name": "Resterend filamentgewicht"
+          },
+          "remaining_percent": {
+            "name": "Resterend filament"
+          },
+          "ams_id": {
+            "name": "AMS-ID"
+          },
+          "ams_slot": {
+            "name": "AMS-slot"
+          },
+          "nozzle_diameter": {
+            "name": "Diameter mondstuk"
+          },
+          "nozzle_type": {
+            "name": "Type mondstuk"
+          },
+          "nozzle_type_code": {
+            "name": "Typecode mondstuk"
+          },
+          "max_temperature": {
+            "name": "Maximale temperatuur"
+          },
+          "serial": {
+            "name": "Serienummer"
+          },
+          "filament_id": {
+            "name": "Gloeidraad-ID"
+          },
+          "color": {
+            "name": "Kleur"
+          },
+          "wear": {
+            "name": "Dragen"
+          },
+          "status_raw": {
+            "name": "Status (rauw)"
+          }
+        }
+      },
+      "hotend_rack_printtool_temperature": {
+        "name": "PrintTool {tool_number} temperatuur"
+      },
+      "hotend_rack_printtool_target_temperature": {
+        "name": "PrintTool {tool_number} doeltemperatuur"
+      },
+      "hotend_rack_printtool_used_time": {
+        "name": "PrintTool {tool_number} afdruktijd"
+      },
+      "filament_inventory": {
+        "name": "Filamentinventaris"
       }
     },
     "camera": {
@@ -899,6 +1235,12 @@
       },
       "prompt_sound": {
         "name": "Toestaan van bevestigingsgeluiden"
+      },
+      "ams_heater_drying": {
+        "name": "Verwarmingsdroogmodus"
+      },
+      "ams_heater_power": {
+        "name": "Verwarming vermogen"
       }
     },
     "update": {
@@ -911,7 +1253,9 @@
     "configuration_type": {
       "options": {
         "bambu": "Bambu Lab-cloud",
-        "lan": "Lan-modus"
+        "lan": "Lan-modus",
+        "makerworld": "MakerWorld-account",
+        "ams_heater": "Externe AMS verwarming of droger (smart plug)"
       }
     }
   },

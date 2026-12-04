@@ -17,18 +17,21 @@
       "already_configured": "设备已配置",
       "no_printers": "在帐户中未找到未配置的打印机",
       "cloudflare": "Cloudflare 已阻止连接尝试。",
-      "curl_unavailable": "curl_cffi 库不可用。"
+      "curl_unavailable": "curl_cffi 库不可用。",
+      "no_working_credentials": "此帐户没有可用的 Bambu Cloud 打印机凭据。",
+      "reconfigure_not_supported": "只有 MakerWorld 帐户条目可以通过这种方式重新配置。",
+      "reconfigure_successful": "MakerWorld 凭证已更新。"
     },
     "error": {
       "cannot_connect": "连接失败。检查凭据。",
       "invalid_auth": "无效的身份验证",
       "unknown": "意外错误",
       "code_needed": "必须提供验证码。",
-      "verifyCode": "需要验证码。检查您的电子邮件或电话。",
-      "code_expired": "验证码已过期。请求新代码。检查您的电子邮件或电话。",
-      "code_incorrect": "验证码不正确。",
-      "tfaCode": "需要 2FA 代码。",
-      "tfa_csrf_fallback": "Bambu Lab 的双重身份验证端点目前拒绝请求。验证码已发送到您的邮箱或手机，请在下方输入。",
+      "verifyCode": "需要验证码。请查看您的邮箱或短信。",
+      "code_expired": "验证码已过期，已重新请求验证码。请查看您的邮箱或短信。",
+      "code_incorrect": "验证码不正确，请重新输入。",
+      "tfaCode": "需要 2FA 代码。请立即输入。",
+      "tfa_csrf_fallback": "Bambu Lab 的双重身份验证端点目前拒绝请求。验证码已发送到您的邮箱或短信，请在下方输入。",
       "cannot_connect_local_timeout": "连接失败。连接超时。",
       "cannot_connect_local_access_denied": "连接失败。访问被拒绝 - 检查访问代码。",
       "cannot_connect_local_incorrect_serial": "连接失败。打印机关闭连接 - 检查序列号。",
@@ -56,8 +59,8 @@
           "email": "电子邮件地址或电话号码",
           "password": "密码",
           "newCode": "请求新代码",
-          "verifyCode": "邮箱或手机验证码",
-          "tfaCode": "二因素验证码"
+          "verifyCode": "邮箱或短信验证码",
+          "tfaCode": "2FA 代码"
         }
       },
       "Bambu_Choose_Device": {
@@ -68,14 +71,14 @@
       },
       "Bambu_Lan": {
         "title": "设置本地连接",
-        "description": "您可以选择直接连接打印机 mqtt 而不是 Bambu Lab 云。这为 Bambu Lab 云中断提供了弹性，但 Bambu Lab 在这种混合模式下对打印机的控制受到限制，因此某些控制将不可用。\n\r无论选择如何，集成都会从 Bambu Lab 云获取打印机 IP 地址，并确认它可以连接到它，因为这是相机、打印历史记录和延时摄影支持所必需的。如果您的家庭助理无法访问您的打印机，那么您可以禁用此检查，但您将失去这些功能。",
+        "description": "您可以选择直接连接打印机 mqtt 而不是 Bambu Lab 云。这为 Bambu Lab 云中断提供了弹性，但 Bambu Lab 在这种混合模式下对打印机的控制受到限制，因此某些控制将不可用。\n\r无论选择如何，集成都会从 Bambu Lab 云获取打印机 IP 地址，并确认它可以连接到它，因为这是相机、打印历史记录和延时摄影支持所必需的。如果 Home Assistant 无法访问您的打印机，那么您可以禁用此检查，但您将失去这些功能。",
         "data": {
           "local_mqtt": "直接连接打印机 mqtt：",
           "host": "本地打印机 IP 地址：",
           "access_code": "访问码",
           "usage_hours": "当前使用时间（可选）：",
-          "print_cache_count": "缓存到家庭助理的模型数量（无限的-1）：",
-          "timelapse_cache_count": "缓存到家庭助理的及时视频数量（-1用于无限）：",
+          "print_cache_count": "缓存到 Home Assistant 的模型数量（-1 表示无限）：",
+          "timelapse_cache_count": "缓存到 Home Assistant 的延时摄影数量（-1 表示无限）：",
           "skip_local_mqtt": "跳过本地mqtt连接测试（不推荐）："
         },
         "sections": {
@@ -84,7 +87,9 @@
             "description": "仅当您具有非标准设置时，才需要这些选项。",
             "data": {
               "disable_ssl_verify": "禁用SSL验证",
-              "enable_firmware_update": "启用固件更新支持"
+              "enable_firmware_update": "启用固件更新支持",
+              "enable_filament_inventory": "启用灯丝库存（灯丝管理器，需要 Bambu Cloud）",
+              "filament_inventory_interval": "灯丝库存刷新间隔（分钟）："
             }
           }
         }
@@ -97,8 +102,8 @@
           "host": "本地打印机 IP 地址：",
           "access_code": "访问码",
           "usage_hours": "当前使用时间（可选）：",
-          "print_cache_count": "缓存到家庭助理的模型数量（无限的-1）：",
-          "timelapse_cache_count": "缓存到家庭助理的及时视频数量（-1用于无限）："
+          "print_cache_count": "缓存到 Home Assistant 的模型数量（-1 表示无限）：",
+          "timelapse_cache_count": "缓存到 Home Assistant 的延时摄影数量（-1 表示无限）："
         },
         "sections": {
           "advanced": {
@@ -106,9 +111,18 @@
             "description": "仅当您具有非标准设置时，才需要这些选项。",
             "data": {
               "disable_ssl_verify": "禁用SSL验证",
-              "enable_firmware_update": "启用固件更新支持"
+              "enable_firmware_update": "启用固件更新支持",
+              "enable_filament_inventory": "启用灯丝库存（灯丝管理器，需要 Bambu Cloud）",
+              "filament_inventory_interval": "灯丝库存刷新间隔（分钟）："
             }
           }
+        }
+      },
+      "makerworld": {
+        "title": "创客世界账户",
+        "description": "使用现有打印机条目中的有效 Bambu Cloud 凭据。无需额外登录。",
+        "data": {
+          "username": "班布帐号："
         }
       }
     }
@@ -116,18 +130,20 @@
   "options": {
     "abort": {
       "cloudflare": "Cloudflare 已阻止连接尝试。",
-      "curl_unavailable": "curl_cffi 库不可用。"
+      "curl_unavailable": "curl_cffi 库不可用。",
+      "no_working_credentials": "此帐户没有可用的 Bambu Cloud 打印机凭据。",
+      "no_ams": "此打印机上尚未识别出 AMS。等待打印机连接并报告其 AMS 单位，然后重试。"
     },
     "error": {
       "cannot_connect": "连接失败。检查凭据。",
       "invalid_auth": "无效的身份验证",
       "unknown": "意外错误",
       "code_needed": "必须提供验证码。",
-      "verifyCode": "需要验证码。检查您的电子邮件或电话。",
-      "code_expired": "验证码已过期。请求新代码。检查您的电子邮件或电话。",
-      "code_incorrect": "验证码不正确。",
-      "tfaCode": "需要 2FA 代码。",
-      "tfa_csrf_fallback": "Bambu Lab 的双重身份验证端点目前拒绝请求。验证码已发送到您的邮箱或手机，请在下方输入。",
+      "verifyCode": "需要验证码。请查看您的邮箱或短信。",
+      "code_expired": "验证码已过期，已重新请求验证码。请查看您的邮箱或短信。",
+      "code_incorrect": "验证码不正确，请重新输入。",
+      "tfaCode": "需要 2FA 代码。请立即输入。",
+      "tfa_csrf_fallback": "Bambu Lab 的双重身份验证端点目前拒绝请求。验证码已发送到您的邮箱或短信，请在下方输入。",
       "cannot_connect_local_timeout": "连接失败。连接超时。",
       "cannot_connect_local_access_denied": "连接失败。访问被拒绝 - 检查访问代码。",
       "cannot_connect_local_incorrect_serial": "连接失败。打印机关闭连接 - 检查序列号。",
@@ -156,21 +172,21 @@
           "email": "电子邮件地址或电话号码",
           "password": "密码",
           "newCode": "请求新代码",
-          "verifyCode": "邮箱或手机验证码",
-          "tfaCode": "二因素验证码"
+          "verifyCode": "邮箱或短信验证码",
+          "tfaCode": "2FA 代码"
         }
       },
       "Bambu_Lan": {
         "title": "调整打印机配置",
-        "description": "您可以选择直接连接打印机 mqtt 而不是 Bambu Lab 云。这为 Bambu Lab 云中断提供了弹性，但 Bambu Lab 在这种混合模式下对打印机的控制受到限制，因此某些控制将不可用。\n\r无论选择如何，集成都会从 Bambu Lab 云获取打印机 IP 地址，并确认它可以连接到它，因为这是相机、打印历史记录和延时摄影支持所必需的。如果您的家庭助理无法访问您的打印机，那么您可以禁用此检查，但您将失去这些功能。",
+        "description": "您可以选择直接连接打印机 mqtt 而不是 Bambu Lab 云。这为 Bambu Lab 云中断提供了弹性，但 Bambu Lab 在这种混合模式下对打印机的控制受到限制，因此某些控制将不可用。\n\r无论选择如何，集成都会从 Bambu Lab 云获取打印机 IP 地址，并确认它可以连接到它，因为这是相机、打印历史记录和延时摄影支持所必需的。如果 Home Assistant 无法访问您的打印机，那么您可以禁用此检查，但您将失去这些功能。",
         "data": {
           "serial": "调整设置：",
           "host": "本地打印机 IP 地址：",
           "access_code": "访问码",
           "local_mqtt": "直接连接打印机 mqtt：",
           "usage_hours": "当前使用时间（可选）：",
-          "print_cache_count": "缓存到家庭助理的模型数量（无限的-1）：",
-          "timelapse_cache_count": "缓存到家庭助理的及时视频数量（-1用于无限）：",
+          "print_cache_count": "缓存到 Home Assistant 的模型数量（-1 表示无限）：",
+          "timelapse_cache_count": "缓存到 Home Assistant 的延时摄影数量（-1 表示无限）：",
           "skip_local_mqtt": "跳过本地mqtt连接测试（不推荐）："
         },
         "sections": {
@@ -179,7 +195,9 @@
             "description": "这些高级选项是早期或风险的功能。阅读文档并自行使用它们。",
             "data": {
               "disable_ssl_verify": "禁用SSL验证",
-              "enable_firmware_update": "启用固件更新支持"
+              "enable_firmware_update": "启用固件更新支持",
+              "enable_filament_inventory": "启用灯丝库存（灯丝管理器，需要 Bambu Cloud）",
+              "filament_inventory_interval": "灯丝库存刷新间隔（分钟）："
             }
           }
         }
@@ -191,8 +209,8 @@
           "host": "本地打印机 IP 地址：",
           "access_code": "访问码",
           "usage_hours": "当前使用时间（可选）：",
-          "print_cache_count": "缓存到家庭助理的模型数量（无限的-1）：",
-          "timelapse_cache_count": "缓存到家庭助理的及时视频数量（-1用于无限）："
+          "print_cache_count": "缓存到 Home Assistant 的模型数量（-1 表示无限）：",
+          "timelapse_cache_count": "缓存到 Home Assistant 的延时摄影数量（-1 表示无限）："
         },
         "sections": {
           "advanced": {
@@ -200,9 +218,23 @@
             "description": "这些高级选项是早期或有风险的功能。阅读文档并自行使用它们。",
             "data": {
               "disable_ssl_verify": "禁用SSL验证",
-              "enable_firmware_update": "启用固件更新支持"
+              "enable_firmware_update": "启用固件更新支持",
+              "enable_filament_inventory": "启用灯丝库存（灯丝管理器，需要 Bambu Cloud）",
+              "filament_inventory_interval": "灯丝库存刷新间隔（分钟）："
             }
           }
+        }
+      },
+      "ams_heater": {
+        "title": "外部 AMS 加热器或干燥器",
+        "description": "附加 AMS 加热器和烘干机，例如 SUNLU AMS 加热器和 EIBOS X 系列（Dyas/Tetras）没有网络连接，因此家庭助理通过切换其供电的智能插头来控制它们。\n\n为每个装有加热器的 AMS 选择该插头，或将其留空。每个链接的 AMS 均获得加热器干燥模式、加热器功率、湿度阈值、温度截止和运行时间限制实体。\n\n将加热器或烘干机本身设置为在通电时开始加热，因此切换插头实际上开始烘干。"
+      },
+      "makerworld": {
+        "title": "创客世界账户",
+        "description": "使用现有打印机条目中的有效 Bambu Cloud 凭据。无需额外登录。",
+        "data": {
+          "username": "班布帐号：",
+          "credential_source": "班布帐号："
         }
       }
     }
@@ -231,7 +263,7 @@
         "name": "挤出机耗材状态"
       },
       "developer_lan_mode": {
-        "name": "开发人员LAN模式"
+        "name": "开发者 LAN 模式"
       },
       "mqtt_encryption": {
         "name": "MQTT加密固件"
@@ -244,6 +276,15 @@
       },
       "hybrid_mode_blocks_control": {
         "name": "混合 MQTT 块控制"
+      },
+      "left_extruder_filament_state": {
+        "name": "左挤出机丝"
+      },
+      "right_extruder_filament_state": {
+        "name": "右挤出机丝"
+      },
+      "top_cover_open": {
+        "name": "顶盖"
       }
     },
     "button": {
@@ -270,6 +311,12 @@
       },
       "buzzer_beeping": {
         "name": "蜂鸣器 - 蜂鸣器"
+      },
+      "hotend_rack_raise": {
+        "name": "升高架"
+      },
+      "hotend_rack_lower": {
+        "name": "下机架"
       }
     },
     "fan": {
@@ -284,6 +331,31 @@
       },
       "secondary_aux_fan": {
         "name": "辅助辅助风扇"
+      },
+      "part_fan": {
+        "name": "部分风扇"
+      },
+      "left_aux_fan": {
+        "name": "左辅助风扇"
+      },
+      "right_aux_fan": {
+        "name": "右辅助风扇"
+      },
+      "exhaust_fan": {
+        "name": "排气扇"
+      },
+      "air_purifier": {
+        "name": "空气净化器",
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "auto": "汽车",
+              "silent": "沉默的",
+              "standard": "标准",
+              "max": "最大限度"
+            }
+          }
+        }
       }
     },
     "image": {
@@ -317,6 +389,18 @@
       },
       "target_chamber_temperature": {
         "name": "室目标温度"
+      },
+      "ams_heater_humidity_on": {
+        "name": "加热器开启湿度"
+      },
+      "ams_heater_humidity_off": {
+        "name": "加热器关闭湿度"
+      },
+      "ams_heater_max_temperature": {
+        "name": "加热器温度截止"
+      },
+      "ams_heater_max_runtime": {
+        "name": "加热器最大运行时间"
       }
     },
     "select": {
@@ -427,7 +511,7 @@
           "paused_low_fan_speed_heat_break": "由于散热风扇速度低而暂停",
           "paused_chamber_temperature_control_error": "由于腔室温度控制错误而暂停",
           "cooling_chamber": "冷却室",
-          "paused_user_gcode": "由用户添加的 gcode 暂停指令暂停",
+          "paused_user_gcode": "由于 Gcode 暂停指令而暂停",
           "motor_noise_showoff": "电机噪音标定结果展示",
           "paused_nozzle_filament_covered_detected": "由于检测到喷嘴裹头而暂停",
           "paused_cutter_error": "由于切刀错误而暂停",
@@ -475,7 +559,8 @@
           "build_plate_alignment_detection": "构建板对齐检测",
           "heatbed_surface_foreign_object_detection": "热床表面异物检测",
           "heatbed_underside_foreign_object_detection": "热床底部异物检测",
-          "pre_extrusion_before_printing": "印刷前预挤出"
+          "pre_extrusion_before_printing": "印刷前预挤出",
+          "heatbed_stabilizing": "稳定热床"
         }
       },
       "print_progress": {
@@ -508,11 +593,11 @@
       "print_bed_type": {
         "name": "打印板类型",
         "state": {
-          "textured_plate": "纹理PEI打印版",
+          "textured_plate": "纹理PEI打印板",
           "cool_plate": "低温打印板/PLA打印板",
           "hot_plate": "光面PEI打印板/高温打印板",
           "eng_plate": "工程材料打印板",
-          "supertack_plate": "凉爽的板supertack"
+          "supertack_plate": "低温打印板 SuperTack"
         }
       },
       "print_length": {
@@ -563,12 +648,12 @@
       "nozzle_type": {
         "name": "喷嘴类型",
         "state": {
-          "hardened_steel": "硬化钢喷嘴",
-          "stainless_steel": "不锈钢喷嘴",
+          "hardened_steel": "硬化钢",
+          "stainless_steel": "不锈钢",
           "tungsten_carbide": "碳化钨",
-          "high_flow_hardened_steel": "硬化钢",
-          "high_flow_stainless_steel": "不锈钢有大流动",
-          "high_flow_tungsten_carbide": "碳化氢碳化物含量大",
+          "high_flow_hardened_steel": "高流量硬化钢",
+          "high_flow_stainless_steel": "高流量不锈钢",
+          "high_flow_tungsten_carbide": "高流量碳化钨",
           "tpu_high_flow": "TPU 高流量",
           "unknown": "未知"
         }
@@ -710,7 +795,7 @@
         "name": "跳过对象"
       },
       "gcode_file_downloaded": {
-        "name": "GCODE文件下载"
+        "name": "Gcode 文件已下载"
       },
       "remaining_drying_time": {
         "name": "剩余的干燥时间"
@@ -739,7 +824,8 @@
           "missing": "丢失的",
           "normal": "普通的",
           "abnormal": "异常",
-          "readonly": "只读"
+          "readonly": "只读",
+          "not_applicable": "不适用"
         }
       },
       "left_nozzle_diameter": {
@@ -751,9 +837,9 @@
           "hardened_steel": "硬化钢",
           "stainless_steel": "不锈钢",
           "tungsten_carbide": "碳化钨",
-          "high_flow_hardened_steel": "硬化钢",
-          "high_flow_stainless_steel": "不锈钢有大流动",
-          "high_flow_tungsten_carbide": "碳化氢碳化物含量大"
+          "high_flow_hardened_steel": "高流量硬化钢",
+          "high_flow_stainless_steel": "高流量不锈钢",
+          "high_flow_tungsten_carbide": "高流量碳化钨"
         }
       },
       "right_nozzle_diameter": {
@@ -765,9 +851,9 @@
           "hardened_steel": "硬化钢",
           "stainless_steel": "不锈钢",
           "tungsten_carbide": "碳化钨",
-          "high_flow_hardened_steel": "硬化钢",
-          "high_flow_stainless_steel": "不锈钢有大流动",
-          "high_flow_tungsten_carbide": "碳化氢碳化物含量大"
+          "high_flow_hardened_steel": "高流量硬化钢",
+          "high_flow_stainless_steel": "高流量不锈钢",
+          "high_flow_tungsten_carbide": "高流量碳化钨"
         }
       },
       "model_download_percentage": {
@@ -800,7 +886,7 @@
           "unlock_hotend": "解锁热端",
           "lift_hotend_rack": "升降架",
           "place_hotend": "放置热端",
-          "pick_hotend": "采摘热端",
+          "pick_hotend": "拾取热端",
           "lock_hotend": "锁定热端"
         }
       },
@@ -818,12 +904,12 @@
           "nozzle_type": {
             "name": "喷嘴类型",
             "state": {
-              "hardened_steel": "淬火钢",
+              "hardened_steel": "硬化钢",
               "stainless_steel": "不锈钢",
               "tungsten_carbide": "碳化钨",
-              "high_flow_hardened_steel": "高流动硬化钢",
-              "high_flow_stainless_steel": "高流动不锈钢",
-              "high_flow_tungsten_carbide": "高流动碳化钨",
+              "high_flow_hardened_steel": "高流量硬化钢",
+              "high_flow_stainless_steel": "高流量不锈钢",
+              "high_flow_tungsten_carbide": "高流量碳化钨",
               "unknown": "未知"
             }
           },
@@ -879,7 +965,257 @@
         "name": "干燥丝"
       },
       "hotend_rack_hotend_used_time": {
-        "name": "Hotend {hotend_id} 使用时间"
+        "name": "热端 {hotend_id} 使用时间"
+      },
+      "makerworld_boosts_received": {
+        "name": "收到的奖励"
+      },
+      "makerworld_prints_total": {
+        "name": "印刷品包括。打印配置文件"
+      },
+      "makerworld_downloads_total": {
+        "name": "下载包括。打印配置文件"
+      },
+      "makerworld_points": {
+        "name": "积分"
+      },
+      "makerworld_points_earned": {
+        "name": "获得积分"
+      },
+      "makerworld_points_spent": {
+        "name": "花费积分"
+      },
+      "makerworld_points_exclusive": {
+        "name": "专属积分"
+      },
+      "makerworld_boost_tokens": {
+        "name": "提升代币"
+      },
+      "makerworld_boosts_used": {
+        "name": "使用的提升"
+      },
+      "makerworld_boosts_expired": {
+        "name": "奖励已过期"
+      },
+      "makerworld_downloads": {
+        "name": "下载"
+      },
+      "makerworld_instance_downloads": {
+        "name": "打印资料下载"
+      },
+      "makerworld_prints": {
+        "name": "印刷"
+      },
+      "makerworld_instance_prints": {
+        "name": "打印个人资料打印"
+      },
+      "makerworld_designs": {
+        "name": "已发布型号"
+      },
+      "makerworld_likes": {
+        "name": "喜欢"
+      },
+      "makerworld_collections": {
+        "name": "收藏"
+      },
+      "makerworld_followers": {
+        "name": "追随者"
+      },
+      "makerworld_following": {
+        "name": "下列的"
+      },
+      "makerworld_level": {
+        "name": "等级"
+      },
+      "active_nozzle": {
+        "name": "主动喷嘴",
+        "state": {
+          "left": "左边",
+          "right": "正确的"
+        }
+      },
+      "ams_status": {
+        "name": "地位",
+        "state": {
+          "idle": "闲置的",
+          "changing_filament": "更换灯丝",
+          "heating_nozzle": "加热喷嘴",
+          "cutting_filament": "切割灯丝",
+          "pulling_back_filament": "拉回电流灯丝",
+          "pushing_new_filament": "推新丝",
+          "purging_old_filament": "清除旧灯丝",
+          "checking_position": "检查灯丝位置",
+          "rfid_identifying": "识别射频识别",
+          "filament_loaded": "灯丝加载",
+          "calibration": "校准",
+          "cold_pull": "冷拉",
+          "self_check": "自检",
+          "debug": "调试",
+          "unknown": "未知"
+        }
+      },
+      "track_switch_input": {
+        "name": "轨道开关输入 {input_number}",
+        "state": {
+          "left": "左喷嘴",
+          "right": "右喷嘴",
+          "empty": "空的"
+        }
+      },
+      "connected_nozzle": {
+        "name": "连接喷嘴",
+        "state": {
+          "left": "左边",
+          "right": "正确的",
+          "track_switch": "轨道开关"
+        }
+      },
+      "part_fan_speed": {
+        "name": "零件风扇转速"
+      },
+      "left_aux_fan_speed": {
+        "name": "左辅助风扇转速"
+      },
+      "right_aux_fan_speed": {
+        "name": "右辅助风扇速度"
+      },
+      "exhaust_fan_speed": {
+        "name": "排风扇转速"
+      },
+      "external_storage_connection": {
+        "name": "外部存储连接",
+        "state": {
+          "connected": "已连接",
+          "disconnected": "已断开连接"
+        }
+      },
+      "external_storage_total": {
+        "name": "外部存储总计"
+      },
+      "external_storage_used": {
+        "name": "使用的外部存储"
+      },
+      "external_storage_free": {
+        "name": "外部存储免费"
+      },
+      "zone_temperature": {
+        "name": "区域 {zone_number} 温度",
+        "state_attributes": {
+          "zone": {
+            "name": "区"
+          },
+          "zone_id": {
+            "name": "区域ID"
+          },
+          "slots": {
+            "name": "老虎机"
+          },
+          "dry_setting": {
+            "name": "烘干设定"
+          }
+        }
+      },
+      "zone_humidity": {
+        "name": "区域 {zone_number} 湿度",
+        "state_attributes": {
+          "zone": {
+            "name": "区"
+          },
+          "zone_id": {
+            "name": "区域ID"
+          },
+          "slots": {
+            "name": "老虎机"
+          },
+          "dry_setting": {
+            "name": "烘干设定"
+          }
+        }
+      },
+      "air_purifier_pm25": {
+        "name": "PM2.5"
+      },
+      "air_purifier_fan_speed": {
+        "name": "风扇转速"
+      },
+      "hotend_rack_swaptek_holder_position": {
+        "name": "Swaptek 位置（原始）"
+      },
+      "hotend_rack_swaptek_holder_state": {
+        "name": "Swaptek 状态（原始）"
+      },
+      "hotend_rack_printtool": {
+        "name": "打印工具 {tool_number}",
+        "state": {
+          "mounted": "已安装",
+          "docked": "停靠",
+          "empty": "空的"
+        },
+        "state_attributes": {
+          "tool": {
+            "name": "工具"
+          },
+          "filament_diameter": {
+            "name": "灯丝直径"
+          },
+          "filament_name": {
+            "name": "灯丝名称"
+          },
+          "filament_type": {
+            "name": "灯丝类型"
+          },
+          "remaining_weight_g": {
+            "name": "剩余灯丝重量"
+          },
+          "remaining_percent": {
+            "name": "剩余灯丝"
+          },
+          "ams_id": {
+            "name": "AMS ID"
+          },
+          "ams_slot": {
+            "name": "AMS插槽"
+          },
+          "nozzle_diameter": {
+            "name": "喷嘴直径"
+          },
+          "nozzle_type": {
+            "name": "喷嘴类型"
+          },
+          "nozzle_type_code": {
+            "name": "喷嘴类型代码"
+          },
+          "max_temperature": {
+            "name": "最高温度"
+          },
+          "serial": {
+            "name": "序列号"
+          },
+          "filament_id": {
+            "name": "灯丝内径"
+          },
+          "color": {
+            "name": "颜色"
+          },
+          "wear": {
+            "name": "穿"
+          },
+          "status_raw": {
+            "name": "状态（原始）"
+          }
+        }
+      },
+      "hotend_rack_printtool_temperature": {
+        "name": "PrintTool {tool_number} 温度"
+      },
+      "hotend_rack_printtool_target_temperature": {
+        "name": "PrintTool {tool_number} 目标温度"
+      },
+      "hotend_rack_printtool_used_time": {
+        "name": "PrintTool {tool_number} 打印时间"
+      },
+      "filament_inventory": {
+        "name": "长丝库存"
       }
     },
     "camera": {
@@ -899,6 +1235,12 @@
       },
       "ftp": {
         "name": "打印机加载模型数据"
+      },
+      "ams_heater_drying": {
+        "name": "加热器干燥方式"
+      },
+      "ams_heater_power": {
+        "name": "加热器功率"
       }
     },
     "update": {
@@ -911,7 +1253,9 @@
     "configuration_type": {
       "options": {
         "bambu": "Bambu Lab 云",
-        "lan": "局域网模式"
+        "lan": "局域网模式",
+        "makerworld": "创客世界账户",
+        "ams_heater": "外部 AMS 加热器或干燥器（智能插头）"
       }
     }
   },
@@ -930,15 +1274,15 @@
     },
     "mqtt_encryption_enabled": {
       "title": "启用 MQTT 加密",
-      "description": "{device} 已连接到云并启用了 mqtt 加密。这种集成只能控制光。所有其他控件均不可用。打印机必须设置为开发人员 LAN 模式才能允许家庭助理进行控制。"
+      "description": "{device} 已连接到云并启用了 mqtt 加密。此集成只能控制灯光，其他控制方式均不可用。必须将打印机设置为开发者 LAN 模式，Home Assistant 才能进行控制。"
     },
     "hybrid_mode_blocking": {
       "title": "混合连接块控制",
       "description": "{device} 已连接云，但通过集成具有本地 mqtt 连接。这会阻止设置温度和重印历史记录。将连接切换到纯云以实现完全控制。"
     },
     "access_code_rejected": {
-      "title": "访问代码被拒绝",
-      "description": "打印机拒绝为 {device} 配置的访问代码。这通常意味着代码已重新生成，例如通过恢复出厂设置。从打印机的网络设置屏幕读取新的访问代码并重新配置与其集成。"
+      "title": "访问码被拒绝",
+      "description": "打印机拒绝了为 {device} 配置的访问码。这通常表示访问码已被重新生成（例如恢复出厂设置后）。请在打印机的网络设置界面查看新的访问码，并用它重新配置集成。"
     }
   }
 }

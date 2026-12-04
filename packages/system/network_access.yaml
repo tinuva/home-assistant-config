@@ -87,7 +87,7 @@ automation:
                 entity_id: switch.office_feed_2_office_feed_2
           - service: switch.turn_off
             data:
-                entity_id: switch.cpt_5cg2332ssh
+                entity_id: switch.mac_blocked
           - choose:
                 # If night trigger, skip timer
                 - conditions:
@@ -106,7 +106,7 @@ automation:
     - alias: Start timer after Turn off network access
       trigger:
           - platform: state
-            entity_id: switch.cpt_5cg2332ssh
+            entity_id: switch.mac_blocked
             from: "on"
             to: "off"
       condition:
@@ -123,14 +123,14 @@ automation:
                 duration: >
                     {{ states('input_number.88e9fe88abfe_off_time_duration') | int * 60 }}
 
-    # enforce dining_l2 stays off while switch.cpt_5cg2332ssh is off
+    # enforce dining_l2 stays off while switch.mac_blocked is off
     - alias: Enforce dining_l2 off while cpt_5cg2332ssh is off
       trigger:
           - platform: time_pattern
             minutes: "/1"
       condition:
           - condition: state
-            entity_id: switch.cpt_5cg2332ssh
+            entity_id: switch.mac_blocked
             state: "off"
           - condition: state
             entity_id: light.eetkamer_eetkamer
@@ -152,7 +152,7 @@ automation:
       action:
           - service: switch.turn_on
             data:
-                entity_id: switch.cpt_5cg2332ssh
+                entity_id: switch.mac_blocked
           - service: switch.turn_on
             data:
                 entity_id: switch.office_feed_2_office_feed_2

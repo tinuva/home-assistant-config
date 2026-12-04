@@ -17,7 +17,10 @@
       "already_configured": "El dispositiu ja estava configurat",
       "no_printers": "No s'han trobat impressores configurades al compte.",
       "cloudflare": "Cloudflare ha bloquejat l'intent de connexió.",
-      "curl_unavailable": "La llibreria curl_cffi no està disponible."
+      "curl_unavailable": "La llibreria curl_cffi no està disponible.",
+      "no_working_credentials": "No hi ha cap credencial d'impressora de Bambu Cloud disponible per a aquest compte.",
+      "reconfigure_not_supported": "Només es poden reconfigurar d'aquesta manera les entrades del compte MakerWorld.",
+      "reconfigure_successful": "S'han actualitzat les credencials de MakerWorld."
     },
     "error": {
       "cannot_connect": "Error de connexió. Revisa les credencials.",
@@ -84,7 +87,9 @@
             "description": "Aquestes opcions només són necessàries si teniu una configuració no estàndard.",
             "data": {
               "disable_ssl_verify": "Desactiva la verificació SSL",
-              "enable_firmware_update": "Activa l'assistència d'actualització del firmware"
+              "enable_firmware_update": "Activa l'assistència d'actualització del firmware",
+              "enable_filament_inventory": "Activa l'inventari de filaments (Gestor de filaments, requereix Bambu Cloud)",
+              "filament_inventory_interval": "Interval d'actualització de l'inventari de filaments (minuts):"
             }
           }
         }
@@ -106,9 +111,18 @@
             "description": "Aquestes opcions només són necessàries si teniu una configuració no estàndard.",
             "data": {
               "disable_ssl_verify": "Desactiva la verificació SSL",
-              "enable_firmware_update": "Activa l'assistència d'actualització del firmware"
+              "enable_firmware_update": "Activa l'assistència d'actualització del firmware",
+              "enable_filament_inventory": "Activa l'inventari de filaments (Gestor de filaments, requereix Bambu Cloud)",
+              "filament_inventory_interval": "Interval d'actualització de l'inventari de filaments (minuts):"
             }
           }
+        }
+      },
+      "makerworld": {
+        "title": "Compte de MakerWorld",
+        "description": "Utilitzeu les credencials de Bambu Cloud que funcionin des d'una entrada d'impressora existent. No es requereix cap inici de sessió addicional.",
+        "data": {
+          "username": "Compte Bambu:"
         }
       }
     }
@@ -116,7 +130,9 @@
   "options": {
     "abort": {
       "cloudflare": "Cloudflare ha bloquejat l'intent de connexió.",
-      "curl_unavailable": "La llibreria curl_cffi no està disponible."
+      "curl_unavailable": "La llibreria curl_cffi no està disponible.",
+      "no_working_credentials": "No hi ha cap credencial d'impressora de Bambu Cloud disponible per a aquest compte.",
+      "no_ams": "Encara no s'ha identificat cap AMS en aquesta impressora. Espereu que la impressora es connecti i informi de les seves unitats AMS i, a continuació, torneu-ho a provar."
     },
     "error": {
       "cannot_connect": "Error de connexió.",
@@ -179,7 +195,9 @@
             "description": "Aquestes opcions avançades són una funcionalitat precoç o arriscada. Llegiu la documentació i utilitzeu -les pel vostre propi risc.",
             "data": {
               "disable_ssl_verify": "Desactiva la verificació SSL",
-              "enable_firmware_update": "Activa l'assistència d'actualització del firmware"
+              "enable_firmware_update": "Activa l'assistència d'actualització del firmware",
+              "enable_filament_inventory": "Activa l'inventari de filaments (Gestor de filaments, requereix Bambu Cloud)",
+              "filament_inventory_interval": "Interval d'actualització de l'inventari de filaments (minuts):"
             }
           }
         }
@@ -200,9 +218,23 @@
             "description": "Aquestes opcions avançades són una funcionalitat precoç o arriscada. Llegiu la documentació i utilitzeu -les pel vostre propi risc.",
             "data": {
               "disable_ssl_verify": "Desactiva la verificació SSL",
-              "enable_firmware_update": "Activa l'assistència d'actualització del firmware"
+              "enable_firmware_update": "Activa l'assistència d'actualització del firmware",
+              "enable_filament_inventory": "Activa l'inventari de filaments (Gestor de filaments, requereix Bambu Cloud)",
+              "filament_inventory_interval": "Interval d'actualització de l'inventari de filaments (minuts):"
             }
           }
+        }
+      },
+      "ams_heater": {
+        "title": "Escalfador o assecador AMS extern",
+        "description": "Els escalfadors i assecadors AMS addicionals, com ara l'escalfador SUNLU AMS i EIBOS Sèrie X (Dyas/Tetras) no tenen connexió de xarxa, de manera que Home Assistant en controla un canviant l'endoll intel·ligent des del qual s'alimenta.\n\nTrieu aquest endoll per a cada AMS que tingui instal·lat un escalfador o deixeu-lo buit. Cada AMS enllaçat obté entitats de mode d'assecat de l'escalfador, potència de l'escalfador, llindar d'humitat, tall de temperatura i límit de temps d'execució.\n\nConfigureu l'escalfador o l'assecadora perquè comenci a escalfar quan estigui encès, de manera que canviar l'endoll comença a assecar-se."
+      },
+      "makerworld": {
+        "title": "Compte de MakerWorld",
+        "description": "Utilitzeu les credencials de Bambu Cloud que funcionin des d'una entrada d'impressora existent. No es requereix cap inici de sessió addicional.",
+        "data": {
+          "username": "Compte Bambu:",
+          "credential_source": "Compte Bambu:"
         }
       }
     }
@@ -244,6 +276,15 @@
       },
       "hybrid_mode_blocks_control": {
         "name": "Control híbrid de blocs MQTT"
+      },
+      "left_extruder_filament_state": {
+        "name": "Filament de l'extrusora esquerre"
+      },
+      "right_extruder_filament_state": {
+        "name": "Filament extrusor dret"
+      },
+      "top_cover_open": {
+        "name": "Coberta superior"
       }
     },
     "button": {
@@ -270,6 +311,12 @@
       },
       "buzzer_beeping": {
         "name": "Buzzer: beeping"
+      },
+      "hotend_rack_raise": {
+        "name": "Aixecar el bastidor"
+      },
+      "hotend_rack_lower": {
+        "name": "Bastidor inferior"
       }
     },
     "fan": {
@@ -284,6 +331,31 @@
       },
       "secondary_aux_fan": {
         "name": "Ventilador auxiliar secundari"
+      },
+      "part_fan": {
+        "name": "Ventilador parcial"
+      },
+      "left_aux_fan": {
+        "name": "Ventilador auxiliar esquerre"
+      },
+      "right_aux_fan": {
+        "name": "Ventilador auxiliar dret"
+      },
+      "exhaust_fan": {
+        "name": "Ventilador d'escapament"
+      },
+      "air_purifier": {
+        "name": "Purificador d'aire",
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "auto": "Automàtic",
+              "silent": "En silenci",
+              "standard": "Estàndard",
+              "max": "Màx"
+            }
+          }
+        }
       }
     },
     "image": {
@@ -317,6 +389,18 @@
       },
       "target_chamber_temperature": {
         "name": "Temperatura objectiu de la cambra"
+      },
+      "ams_heater_humidity_on": {
+        "name": "Humitat d'encesa de l'escalfador"
+      },
+      "ams_heater_humidity_off": {
+        "name": "Humitat d'apagada de l'escalfador"
+      },
+      "ams_heater_max_temperature": {
+        "name": "Tall de temperatura de l'escalfador"
+      },
+      "ams_heater_max_runtime": {
+        "name": "Temps de funcionament màxim de l'escalfador"
       }
     },
     "select": {
@@ -475,7 +559,8 @@
           "build_plate_alignment_detection": "Construeix detecció d'alineació de plaques",
           "heatbed_surface_foreign_object_detection": "Detecció d'objectes estranys a la superfície del llit calent",
           "heatbed_underside_foreign_object_detection": "Detecció d'objectes estranys a la part inferior del llit calent",
-          "pre_extrusion_before_printing": "Pre-extrusió abans de la impressió"
+          "pre_extrusion_before_printing": "Pre-extrusió abans de la impressió",
+          "heatbed_stabilizing": "Llit calent estabilitzador"
         }
       },
       "print_progress": {
@@ -739,7 +824,8 @@
           "missing": "Perduda",
           "normal": "Normal",
           "abnormal": "Anormal",
-          "readonly": "Llegiu només"
+          "readonly": "Llegiu només",
+          "not_applicable": "No aplicable"
         }
       },
       "left_nozzle_diameter": {
@@ -880,6 +966,256 @@
       },
       "hotend_rack_hotend_used_time": {
         "name": "Hotend {hotend_id} temps utilitzat"
+      },
+      "makerworld_boosts_received": {
+        "name": "Impuls rebuts"
+      },
+      "makerworld_prints_total": {
+        "name": "Impressions incl. imprimir perfils"
+      },
+      "makerworld_downloads_total": {
+        "name": "Descàrregues incl. imprimir perfils"
+      },
+      "makerworld_points": {
+        "name": "Punts"
+      },
+      "makerworld_points_earned": {
+        "name": "Punts guanyats"
+      },
+      "makerworld_points_spent": {
+        "name": "Punts gastats"
+      },
+      "makerworld_points_exclusive": {
+        "name": "Punts exclusius"
+      },
+      "makerworld_boost_tokens": {
+        "name": "Potenciar fitxes"
+      },
+      "makerworld_boosts_used": {
+        "name": "Impuls utilitzats"
+      },
+      "makerworld_boosts_expired": {
+        "name": "Els impulsos han caducat"
+      },
+      "makerworld_downloads": {
+        "name": "Descàrregues"
+      },
+      "makerworld_instance_downloads": {
+        "name": "Imprimeix descàrregues de perfils"
+      },
+      "makerworld_prints": {
+        "name": "Estampats"
+      },
+      "makerworld_instance_prints": {
+        "name": "Imprimeix impressions de perfil"
+      },
+      "makerworld_designs": {
+        "name": "Models publicats"
+      },
+      "makerworld_likes": {
+        "name": "M'agrada"
+      },
+      "makerworld_collections": {
+        "name": "Recull"
+      },
+      "makerworld_followers": {
+        "name": "Seguidors"
+      },
+      "makerworld_following": {
+        "name": "Seguint"
+      },
+      "makerworld_level": {
+        "name": "Nivell"
+      },
+      "active_nozzle": {
+        "name": "Broquet actiu",
+        "state": {
+          "left": "Esquerra",
+          "right": "D'acord"
+        }
+      },
+      "ams_status": {
+        "name": "Estat",
+        "state": {
+          "idle": "Inactiu",
+          "changing_filament": "Canvi de filament",
+          "heating_nozzle": "Broquet de calefacció",
+          "cutting_filament": "Filament de tall",
+          "pulling_back_filament": "Tirant enrere el filament actual",
+          "pushing_new_filament": "Empenyent filament nou",
+          "purging_old_filament": "Purga del filament vell",
+          "checking_position": "Comprovació de la posició del filament",
+          "rfid_identifying": "Identificació RFID",
+          "filament_loaded": "Filament carregat",
+          "calibration": "Calibració",
+          "cold_pull": "Tirada freda",
+          "self_check": "Autocontrol",
+          "debug": "Depuració",
+          "unknown": "Desconegut"
+        }
+      },
+      "track_switch_input": {
+        "name": "Entrada de l'interruptor de pista {input_number}",
+        "state": {
+          "left": "Broquet esquerre",
+          "right": "Broquet dret",
+          "empty": "Buit"
+        }
+      },
+      "connected_nozzle": {
+        "name": "Broquet connectat",
+        "state": {
+          "left": "Esquerra",
+          "right": "D'acord",
+          "track_switch": "Interruptor de pista"
+        }
+      },
+      "part_fan_speed": {
+        "name": "Velocitat del ventilador parcial"
+      },
+      "left_aux_fan_speed": {
+        "name": "Velocitat del ventilador auxiliar esquerre"
+      },
+      "right_aux_fan_speed": {
+        "name": "Velocitat del ventilador auxiliar dret"
+      },
+      "exhaust_fan_speed": {
+        "name": "Velocitat del ventilador d'escapament"
+      },
+      "external_storage_connection": {
+        "name": "Connexió d'emmagatzematge extern",
+        "state": {
+          "connected": "Connectat",
+          "disconnected": "Desconnectat"
+        }
+      },
+      "external_storage_total": {
+        "name": "Emmagatzematge extern total"
+      },
+      "external_storage_used": {
+        "name": "Emmagatzematge extern utilitzat"
+      },
+      "external_storage_free": {
+        "name": "Emmagatzematge extern gratuït"
+      },
+      "zone_temperature": {
+        "name": "Temperatura de la zona {zone_number}",
+        "state_attributes": {
+          "zone": {
+            "name": "Zona"
+          },
+          "zone_id": {
+            "name": "ID de zona"
+          },
+          "slots": {
+            "name": "Ranures"
+          },
+          "dry_setting": {
+            "name": "Configuració d'assecat"
+          }
+        }
+      },
+      "zone_humidity": {
+        "name": "Humitat de la zona {zone_number}",
+        "state_attributes": {
+          "zone": {
+            "name": "Zona"
+          },
+          "zone_id": {
+            "name": "ID de zona"
+          },
+          "slots": {
+            "name": "Ranures"
+          },
+          "dry_setting": {
+            "name": "Configuració d'assecat"
+          }
+        }
+      },
+      "air_purifier_pm25": {
+        "name": "PM2.5"
+      },
+      "air_purifier_fan_speed": {
+        "name": "Velocitat del ventilador"
+      },
+      "hotend_rack_swaptek_holder_position": {
+        "name": "Posició Swaptek (en brut)"
+      },
+      "hotend_rack_swaptek_holder_state": {
+        "name": "Estat de Swaptek (en brut)"
+      },
+      "hotend_rack_printtool": {
+        "name": "PrintTool {tool_number}",
+        "state": {
+          "mounted": "Muntat",
+          "docked": "Acoblat",
+          "empty": "Buit"
+        },
+        "state_attributes": {
+          "tool": {
+            "name": "Eina"
+          },
+          "filament_diameter": {
+            "name": "Diàmetre del filament"
+          },
+          "filament_name": {
+            "name": "Nom del filament"
+          },
+          "filament_type": {
+            "name": "Tipus de filament"
+          },
+          "remaining_weight_g": {
+            "name": "Pes del filament restant"
+          },
+          "remaining_percent": {
+            "name": "Filament restant"
+          },
+          "ams_id": {
+            "name": "ID d'AMS"
+          },
+          "ams_slot": {
+            "name": "Ranura AMS"
+          },
+          "nozzle_diameter": {
+            "name": "Diàmetre del broquet"
+          },
+          "nozzle_type": {
+            "name": "Tipus de broquet"
+          },
+          "nozzle_type_code": {
+            "name": "Codi del tipus de broquet"
+          },
+          "max_temperature": {
+            "name": "Temperatura màxima"
+          },
+          "serial": {
+            "name": "Número de sèrie"
+          },
+          "filament_id": {
+            "name": "ID del filament"
+          },
+          "color": {
+            "name": "Color"
+          },
+          "wear": {
+            "name": "Desgast"
+          },
+          "status_raw": {
+            "name": "Estat (en brut)"
+          }
+        }
+      },
+      "hotend_rack_printtool_temperature": {
+        "name": "Temperatura de PrintTool {tool_number}"
+      },
+      "hotend_rack_printtool_target_temperature": {
+        "name": "Temperatura objectiu PrintTool {tool_number}"
+      },
+      "hotend_rack_printtool_used_time": {
+        "name": "PrintTool {tool_number} temps d'impressió"
+      },
+      "filament_inventory": {
+        "name": "Inventari de filaments"
       }
     },
     "camera": {
@@ -899,6 +1235,12 @@
       },
       "ftp": {
         "name": "Carregueu les dades del model de la impressora"
+      },
+      "ams_heater_drying": {
+        "name": "Mode d'assecat per escalfador"
+      },
+      "ams_heater_power": {
+        "name": "Potència de l'escalfador"
       }
     },
     "update": {
@@ -911,7 +1253,9 @@
     "configuration_type": {
       "options": {
         "bambu": "Núvol Bambu Lab",
-        "lan": "Mode LAN"
+        "lan": "Mode LAN",
+        "makerworld": "Compte de MakerWorld",
+        "ams_heater": "Escalfador o assecador AMS extern (endoll intel·ligent)"
       }
     }
   },

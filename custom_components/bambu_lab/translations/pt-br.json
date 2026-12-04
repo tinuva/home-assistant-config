@@ -17,7 +17,10 @@
       "already_configured": "O dispositivo já está configurado",
       "no_printers": "Nenhuma impressora não configurada encontrada na conta.",
       "cloudflare": "Cloudflare bloqueou a tentativa de conexão.",
-      "curl_unavailable": "A biblioteca curl_cffi não está disponível."
+      "curl_unavailable": "A biblioteca curl_cffi não está disponível.",
+      "no_working_credentials": "Nenhuma credencial de impressora Bambu Cloud funcional está disponível para esta conta.",
+      "reconfigure_not_supported": "Somente as entradas da conta MakerWorld podem ser reconfiguradas desta forma.",
+      "reconfigure_successful": "Credenciais do MakerWorld atualizadas."
     },
     "error": {
       "cannot_connect": "Falha ao conectar. Verifique as credenciais.",
@@ -84,7 +87,9 @@
             "description": "Essas opções são necessárias apenas se você tiver uma configuração fora do padrão.",
             "data": {
               "disable_ssl_verify": "Desative a verificação SSL",
-              "enable_firmware_update": "Ativar suporte de atualização de firmware"
+              "enable_firmware_update": "Ativar suporte de atualização de firmware",
+              "enable_filament_inventory": "Ativar inventário de filamentos (Filament Manager, requer Bambu Cloud)",
+              "filament_inventory_interval": "Intervalo de atualização do inventário de filamentos (minutos):"
             }
           }
         }
@@ -106,9 +111,18 @@
             "description": "Essas opções são necessárias apenas se você tiver uma configuração fora do padrão.",
             "data": {
               "disable_ssl_verify": "Desative a verificação SSL",
-              "enable_firmware_update": "Ativar suporte de atualização de firmware"
+              "enable_firmware_update": "Ativar suporte de atualização de firmware",
+              "enable_filament_inventory": "Ativar inventário de filamentos (Filament Manager, requer Bambu Cloud)",
+              "filament_inventory_interval": "Intervalo de atualização do inventário de filamentos (minutos):"
             }
           }
+        }
+      },
+      "makerworld": {
+        "title": "Conta MakerWorld",
+        "description": "Use credenciais funcionais do Bambu Cloud de uma entrada de impressora existente. Nenhum login adicional é necessário.",
+        "data": {
+          "username": "Conta Bambu:"
         }
       }
     }
@@ -116,7 +130,9 @@
   "options": {
     "abort": {
       "cloudflare": "Cloudflare bloqueou a tentativa de conexão.",
-      "curl_unavailable": "A biblioteca curl_cffi não está disponível."
+      "curl_unavailable": "A biblioteca curl_cffi não está disponível.",
+      "no_working_credentials": "Nenhuma credencial de impressora Bambu Cloud funcional está disponível para esta conta.",
+      "no_ams": "Nenhum AMS foi identificado nesta impressora ainda. Aguarde até que a impressora se conecte e relate suas unidades AMS e tente novamente."
     },
     "error": {
       "cannot_connect": "Falha na conexão",
@@ -179,7 +195,9 @@
             "description": "Essas opções avançadas são funcionalidades precoces ou arriscadas. Leia a documentação e use -os por sua conta e risco.",
             "data": {
               "disable_ssl_verify": "Desative a verificação SSL",
-              "enable_firmware_update": "Ativar suporte de atualização de firmware"
+              "enable_firmware_update": "Ativar suporte de atualização de firmware",
+              "enable_filament_inventory": "Ativar inventário de filamentos (Filament Manager, requer Bambu Cloud)",
+              "filament_inventory_interval": "Intervalo de atualização do inventário de filamentos (minutos):"
             }
           }
         }
@@ -200,9 +218,23 @@
             "description": "Essas opções avançadas são funcionalidades precoces ou arriscadas. Leia a documentação e use -os por sua conta e risco.",
             "data": {
               "disable_ssl_verify": "Desative a verificação SSL",
-              "enable_firmware_update": "Ativar suporte de atualização de firmware"
+              "enable_firmware_update": "Ativar suporte de atualização de firmware",
+              "enable_filament_inventory": "Ativar inventário de filamentos (Filament Manager, requer Bambu Cloud)",
+              "filament_inventory_interval": "Intervalo de atualização do inventário de filamentos (minutos):"
             }
           }
+        }
+      },
+      "ams_heater": {
+        "title": "Aquecedor ou secador AMS externo",
+        "description": "Aquecedores e secadores AMS complementares, como o aquecedor SUNLU AMS e o EIBOS Série X (Dyas/Tetras), não têm conexão de rede, portanto, o Home Assistant controla um trocando o plugue inteligente a partir do qual ele é alimentado.\n\nEscolha esse plugue para cada AMS que tenha um aquecedor instalado ou deixe-o vazio. Cada AMS vinculado obtém o modo de secagem do aquecedor, a potência do aquecedor, o limite de umidade, o corte de temperatura e as entidades de limite de tempo de execução.\n\nConfigure o aquecedor ou secador para começar a aquecer quando estiver ligado, de modo que trocar o plugue realmente comece a secar."
+      },
+      "makerworld": {
+        "title": "Conta MakerWorld",
+        "description": "Use credenciais funcionais do Bambu Cloud de uma entrada de impressora existente. Nenhum login adicional é necessário.",
+        "data": {
+          "username": "Conta Bambu:",
+          "credential_source": "Conta Bambu:"
         }
       }
     }
@@ -244,6 +276,15 @@
       },
       "hybrid_mode_blocks_control": {
         "name": "Controle de blocos MQTT híbridos"
+      },
+      "left_extruder_filament_state": {
+        "name": "Filamento extrusor esquerdo"
+      },
+      "right_extruder_filament_state": {
+        "name": "Filamento extrusor direito"
+      },
+      "top_cover_open": {
+        "name": "Capa superior"
       }
     },
     "button": {
@@ -270,6 +311,12 @@
       },
       "buzzer_beeping": {
         "name": "Caminhante - apitando"
+      },
+      "hotend_rack_raise": {
+        "name": "Levantar rack"
+      },
+      "hotend_rack_lower": {
+        "name": "Rack inferior"
       }
     },
     "fan": {
@@ -284,6 +331,31 @@
       },
       "secondary_aux_fan": {
         "name": "Ventilador auxiliar secundário"
+      },
+      "part_fan": {
+        "name": "Ventilador parcial"
+      },
+      "left_aux_fan": {
+        "name": "Ventilador auxiliar esquerdo"
+      },
+      "right_aux_fan": {
+        "name": "Ventilador auxiliar direito"
+      },
+      "exhaust_fan": {
+        "name": "Exaustor"
+      },
+      "air_purifier": {
+        "name": "Purificador de ar",
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "auto": "Auto",
+              "silent": "Silencioso",
+              "standard": "Padrão",
+              "max": "Máx."
+            }
+          }
+        }
       }
     },
     "image": {
@@ -317,6 +389,18 @@
       },
       "target_chamber_temperature": {
         "name": "Temperatura alvo da câmara"
+      },
+      "ams_heater_humidity_on": {
+        "name": "Umidade de ativação do aquecedor"
+      },
+      "ams_heater_humidity_off": {
+        "name": "Umidade de desligamento do aquecedor"
+      },
+      "ams_heater_max_temperature": {
+        "name": "Corte de temperatura do aquecedor"
+      },
+      "ams_heater_max_runtime": {
+        "name": "Tempo máximo de funcionamento do aquecedor"
       }
     },
     "select": {
@@ -475,7 +559,8 @@
           "build_plate_alignment_detection": "Detecção de alinhamento de placa de construção",
           "heatbed_surface_foreign_object_detection": "Detecção de objetos estranhos na superfície do colchão térmico",
           "heatbed_underside_foreign_object_detection": "Detecção de objetos estranhos na parte inferior da cama térmica",
-          "pre_extrusion_before_printing": "Pré-extrusão antes da impressão"
+          "pre_extrusion_before_printing": "Pré-extrusão antes da impressão",
+          "heatbed_stabilizing": "Cama térmica estabilizadora"
         }
       },
       "print_progress": {
@@ -739,7 +824,8 @@
           "missing": "Ausente",
           "normal": "Normal",
           "abnormal": "Anormal",
-          "readonly": "Somente leitura"
+          "readonly": "Somente leitura",
+          "not_applicable": "Não aplicável"
         }
       },
       "left_nozzle_diameter": {
@@ -880,6 +966,256 @@
       },
       "hotend_rack_hotend_used_time": {
         "name": "Hotend {hotend_id} usou tempo"
+      },
+      "makerworld_boosts_received": {
+        "name": "Reforços recebidos"
+      },
+      "makerworld_prints_total": {
+        "name": "Impressões incl. imprimir perfis"
+      },
+      "makerworld_downloads_total": {
+        "name": "Downloads incluídos. imprimir perfis"
+      },
+      "makerworld_points": {
+        "name": "Pontos"
+      },
+      "makerworld_points_earned": {
+        "name": "Pontos ganhos"
+      },
+      "makerworld_points_spent": {
+        "name": "Pontos gastos"
+      },
+      "makerworld_points_exclusive": {
+        "name": "Pontos exclusivos"
+      },
+      "makerworld_boost_tokens": {
+        "name": "Aumentar tokens"
+      },
+      "makerworld_boosts_used": {
+        "name": "Reforços usados"
+      },
+      "makerworld_boosts_expired": {
+        "name": "Os reforços expiraram"
+      },
+      "makerworld_downloads": {
+        "name": "Transferências"
+      },
+      "makerworld_instance_downloads": {
+        "name": "Imprimir downloads de perfil"
+      },
+      "makerworld_prints": {
+        "name": "Impressões"
+      },
+      "makerworld_instance_prints": {
+        "name": "Imprimir impressões de perfil"
+      },
+      "makerworld_designs": {
+        "name": "Modelos publicados"
+      },
+      "makerworld_likes": {
+        "name": "Curtidas"
+      },
+      "makerworld_collections": {
+        "name": "Coleta"
+      },
+      "makerworld_followers": {
+        "name": "Seguidores"
+      },
+      "makerworld_following": {
+        "name": "Seguindo"
+      },
+      "makerworld_level": {
+        "name": "Nível"
+      },
+      "active_nozzle": {
+        "name": "Bocal ativo",
+        "state": {
+          "left": "Esquerda",
+          "right": "Certo"
+        }
+      },
+      "ams_status": {
+        "name": "Status",
+        "state": {
+          "idle": "Parado",
+          "changing_filament": "Troca de filamento",
+          "heating_nozzle": "Bocal de aquecimento",
+          "cutting_filament": "Filamento de corte",
+          "pulling_back_filament": "Puxando o filamento atual",
+          "pushing_new_filament": "Empurrando novo filamento",
+          "purging_old_filament": "Purgando filamento antigo",
+          "checking_position": "Verificando a posição do filamento",
+          "rfid_identifying": "Identificando RFID",
+          "filament_loaded": "Filamento carregado",
+          "calibration": "Calibração",
+          "cold_pull": "Puxada a frio",
+          "self_check": "Autoverificação",
+          "debug": "Depurar",
+          "unknown": "Desconhecido"
+        }
+      },
+      "track_switch_input": {
+        "name": "Entrada do interruptor de rastreamento {input_number}",
+        "state": {
+          "left": "Bocal esquerdo",
+          "right": "Bocal direito",
+          "empty": "Vazio"
+        }
+      },
+      "connected_nozzle": {
+        "name": "Bocal conectado",
+        "state": {
+          "left": "Esquerda",
+          "right": "Certo",
+          "track_switch": "Interruptor de trilha"
+        }
+      },
+      "part_fan_speed": {
+        "name": "Velocidade do ventilador parcial"
+      },
+      "left_aux_fan_speed": {
+        "name": "Velocidade do ventilador auxiliar esquerdo"
+      },
+      "right_aux_fan_speed": {
+        "name": "Velocidade do ventilador auxiliar direito"
+      },
+      "exhaust_fan_speed": {
+        "name": "Velocidade do exaustor"
+      },
+      "external_storage_connection": {
+        "name": "Conexão de armazenamento externo",
+        "state": {
+          "connected": "Conectado",
+          "disconnected": "Desconectado"
+        }
+      },
+      "external_storage_total": {
+        "name": "Total de armazenamento externo"
+      },
+      "external_storage_used": {
+        "name": "Armazenamento externo usado"
+      },
+      "external_storage_free": {
+        "name": "Armazenamento externo gratuito"
+      },
+      "zone_temperature": {
+        "name": "Temperatura da zona {zone_number}",
+        "state_attributes": {
+          "zone": {
+            "name": "Zona"
+          },
+          "zone_id": {
+            "name": "ID da zona"
+          },
+          "slots": {
+            "name": "Caça-níqueis"
+          },
+          "dry_setting": {
+            "name": "Configuração de secagem"
+          }
+        }
+      },
+      "zone_humidity": {
+        "name": "Umidade da zona {zone_number}",
+        "state_attributes": {
+          "zone": {
+            "name": "Zona"
+          },
+          "zone_id": {
+            "name": "ID da zona"
+          },
+          "slots": {
+            "name": "Caça-níqueis"
+          },
+          "dry_setting": {
+            "name": "Configuração de secagem"
+          }
+        }
+      },
+      "air_purifier_pm25": {
+        "name": "PM2,5"
+      },
+      "air_purifier_fan_speed": {
+        "name": "Velocidade do ventilador"
+      },
+      "hotend_rack_swaptek_holder_position": {
+        "name": "Posição Swaptek (bruto)"
+      },
+      "hotend_rack_swaptek_holder_state": {
+        "name": "Status Swaptek (bruto)"
+      },
+      "hotend_rack_printtool": {
+        "name": "Ferramenta de Impressão {tool_number}",
+        "state": {
+          "mounted": "Montado",
+          "docked": "Ancorado",
+          "empty": "Vazio"
+        },
+        "state_attributes": {
+          "tool": {
+            "name": "Ferramenta"
+          },
+          "filament_diameter": {
+            "name": "Diâmetro do filamento"
+          },
+          "filament_name": {
+            "name": "Nome do filamento"
+          },
+          "filament_type": {
+            "name": "Tipo de filamento"
+          },
+          "remaining_weight_g": {
+            "name": "Peso restante do filamento"
+          },
+          "remaining_percent": {
+            "name": "Filamento restante"
+          },
+          "ams_id": {
+            "name": "ID do AMS"
+          },
+          "ams_slot": {
+            "name": "Slot AMS"
+          },
+          "nozzle_diameter": {
+            "name": "Diâmetro do bico"
+          },
+          "nozzle_type": {
+            "name": "Tipo de bico"
+          },
+          "nozzle_type_code": {
+            "name": "Código do tipo de bico"
+          },
+          "max_temperature": {
+            "name": "Temperatura máxima"
+          },
+          "serial": {
+            "name": "Número de série"
+          },
+          "filament_id": {
+            "name": "ID do filamento"
+          },
+          "color": {
+            "name": "Cor"
+          },
+          "wear": {
+            "name": "Vestir"
+          },
+          "status_raw": {
+            "name": "Status (bruto)"
+          }
+        }
+      },
+      "hotend_rack_printtool_temperature": {
+        "name": "Temperatura do PrintTool {tool_number}"
+      },
+      "hotend_rack_printtool_target_temperature": {
+        "name": "Temperatura alvo do PrintTool {tool_number}"
+      },
+      "hotend_rack_printtool_used_time": {
+        "name": "PrintTool {tool_number} tempo de impressão"
+      },
+      "filament_inventory": {
+        "name": "Inventário de filamentos"
       }
     },
     "camera": {
@@ -899,6 +1235,12 @@
       },
       "ftp": {
         "name": "Carregar dados do modelo de impressora"
+      },
+      "ams_heater_drying": {
+        "name": "Modo de secagem do aquecedor"
+      },
+      "ams_heater_power": {
+        "name": "Potência do aquecedor"
       }
     },
     "update": {
@@ -911,7 +1253,9 @@
     "configuration_type": {
       "options": {
         "bambu": "Nuvem Bambu Lab",
-        "lan": "Modo LAN"
+        "lan": "Modo LAN",
+        "makerworld": "Conta MakerWorld",
+        "ams_heater": "Aquecedor ou secador AMS externo (plugue inteligente)"
       }
     }
   },
