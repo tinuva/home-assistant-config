@@ -19,7 +19,7 @@ zone:
     latitude: !secret latitude_work
     longitude: !secret longitude_work
     radius: 310
-    icon: mdi:work
+    icon: mdi:briefcase
 
   - name: Smith Residence
     latitude: !secret latitude_smith_residence

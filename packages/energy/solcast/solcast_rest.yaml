@@ -219,7 +219,7 @@ automation:
                 seconds: 30
           until:
             - condition: template
-              value_template: '{{ states(sensor.solcast_pv_forecast_forecast_today) != "unavailable" }}'
+              value_template: '{{ states(''sensor.solcast_pv_forecast_forecast_today'') != "unavailable" }}'
       - service: mqtt.publish
         data:
           topic: home/solcast/energy_today_predicted
