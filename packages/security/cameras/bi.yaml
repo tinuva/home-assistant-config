@@ -93,12 +93,12 @@ automation:
       #       <https://bi.heaven.za.net/ui3.htm?maximize=1&tab=alerts&cam={{ cam }}&rec={{ bi_dbid }}&timeout=0|Video> {{- '\n' -}}
       # - service: camera.snapshot
       #   data:
-      #     filename: "/config/www/cam_captures/script_log_{{ cam }}.jpg"
+      #     filename: "/config/downloads/cam_captures/script_log_{{ cam }}.jpg"
       #   target:
       #     entity_id: "{{ cam }}"
       - service: downloader.download_file
         data:
-          subdir: /config/www/cam_captures
+          subdir: cam_captures
           filename: "script_log_{{ cam }}.jpg"
           overwrite: true
           url: "https://bi.heaven.za.net/alerts/{{ bi_dbid }}?fulljpeg"
@@ -116,7 +116,7 @@ automation:
           title: "{{ cam  }}"
           data:
             file:
-              path: "/config/www/cam_captures/script_log_{{ cam }}.jpg"
+              path: "/config/downloads/cam_captures/script_log_{{ cam }}.jpg"
       # - service: notify.bezuidenhouts
       #   data:
       #     target: '#alerts-camera'

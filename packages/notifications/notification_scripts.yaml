@@ -64,7 +64,7 @@ script:
             sequence:
               - service: camera.snapshot
                 data:
-                  filename: "/config/www/cam_captures/script_log_{{ cam }}.jpg"
+                  filename: "/config/downloads/cam_captures/script_log_{{ cam }}.jpg"
                 target:
                   entity_id: "{{ cam }}"
               - service: notify.bezuidenhouts
@@ -74,7 +74,7 @@ script:
                   title: '{{ cam  }}'
                   data:
                     file:
-                      path: "/config/www/cam_captures/script_log_{{ cam }}.jpg"
+                      path: "/config/downloads/cam_captures/script_log_{{ cam }}.jpg"
 
         default:
           - service: notify.bezuidenhouts

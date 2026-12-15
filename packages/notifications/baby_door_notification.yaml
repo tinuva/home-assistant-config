@@ -5,8 +5,8 @@ template:
         default_entity_id: binary_sensor.baby_room_door_closed_long
         name: Baby room door closed long
         state: >-
-          {% if states.binary_sensor.baby_room_door_contact.state == 'off' %}
-          {% if (as_timestamp(now()) - as_timestamp(states.binary_sensor.baby_room_door_contact.last_changed))/60 > 30 %}
+          {% if states.binary_sensor.andre_bedroom_contact.state == 'off' %}
+          {% if (as_timestamp(now()) - as_timestamp(states.binary_sensor.andre_bedroom_contact.last_changed))/60 > 30 %}
           off
           {% else %}
           on
