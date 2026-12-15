@@ -165,3 +165,7 @@ solcast-undampened.json
 
 # bambulab stuffs
 www/media/ha-bambulab/00M09A363000342/prints/*
+www/media/ha-bambulab/00M09A363000342/timelapse/*
+
+# go2rtc binary downloaded by the WebRTC integration
+/go2rtc-*
