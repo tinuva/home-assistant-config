@@ -8,8 +8,11 @@ from typing import TYPE_CHECKING
 from homeassistant.components import automation
 from homeassistant.helpers import area_registry as ar
 
-from ....entity_filtering import async_filter_known_area_ids, async_get_all_area_ids
-from ....reference_extraction import (
+from ....references.entity_filtering import (
+    async_filter_known_area_ids,
+    async_get_all_area_ids,
+)
+from ....references.extraction import (
     async_raw_config_references,
     core_references,
     only_in_disabled_steps,
@@ -29,7 +32,6 @@ class SpookRepair(AbstractSpookAutomationReferencesRepair):
         automation.EVENT_AUTOMATION_RELOADED,
         ar.EVENT_AREA_REGISTRY_UPDATED,
     }
-    inspect_on_reload = True
 
     unavailable_entity_class = automation.UnavailableAutomationEntity
     entity_label = "automation"

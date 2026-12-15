@@ -128,6 +128,22 @@ AMS_FILAMENT_SETTING_TEMPLATE = {
     }
 }
 
+# Selects which pressure advance (K) calibration a slot uses. Bambu Studio sends
+# this right after ams_filament_setting; cali_idx -1 means the filament's default
+# K, so without it the printer keeps the previous filament's value.
+EXTRUSION_CALI_SEL_TEMPLATE = {
+    "print": {
+        "sequence_id": "0",
+        "command": "extrusion_cali_sel",
+        "tray_id": 0,  # Global tray index, e.g. ams_id * 4 + slot_id
+        "ams_id": 0,  # Index of the AMS
+        "slot_id": 0,  # Index of the tray with the AMS
+        "cali_idx": -1,  # -1 selects the default K for the filament
+        "filament_id": "",  # The setting ID of the filament profile
+        "nozzle_diameter": "0.4",  # Formatted with one decimal place
+    }
+}
+
 AMS_READ_RFID_TEMPLATE = {
     "print": {
         "sequence_id": "0",
@@ -172,3 +188,7 @@ BUZZER_SET_BEEPING = {"print" : {"sequence_id": "0", "command": "buzzer_ctrl", "
 
 AIRDUCT_SET_MODE_TEMPLATE = {"print": {"sequence_id": "0", "command": "set_airduct", "modeId": 0, "submode": -1}}
 
+# Choose which camera feeds the live view (4 = main, 5 = BirdsEye), exactly as Bambu Studio's
+# MachineObject::command_switch_camera sends it, peer_name included: how the firmware treats
+# another value is unknown.
+SWITCH_LIVEVIEW_CAMERA_TEMPLATE = {"camera": {"sequence_id": "0", "command": "change_liveview_cam_idx", "camera_id": 4, "peer_name": "studio", "version": 1}}

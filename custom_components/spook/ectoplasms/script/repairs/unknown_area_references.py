@@ -8,8 +8,11 @@ from typing import TYPE_CHECKING
 from homeassistant.components import script
 from homeassistant.helpers import area_registry as ar
 
-from ....entity_filtering import async_filter_known_area_ids, async_get_all_area_ids
-from ....reference_extraction import (
+from ....references.entity_filtering import (
+    async_filter_known_area_ids,
+    async_get_all_area_ids,
+)
+from ....references.extraction import (
     async_raw_config_references,
     core_references,
     only_in_disabled_steps,
@@ -26,7 +29,7 @@ class SpookRepair(AbstractSpookEntityComponentUnknownReferencesRepair):
     domain = script.DOMAIN
     repair = "script_unknown_area_references"
     inspect_events = {ar.EVENT_AREA_REGISTRY_UPDATED}
-    inspect_on_reload = True
+    inspect_on_entity_added_or_removed = "script"
 
     unavailable_entity_class = script.UnavailableScriptEntity
     entity_label = "script"

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from homeassistant.components import automation
 from homeassistant.const import EVENT_COMPONENT_LOADED
 
-from ....trigger_ids import unknown_trigger_ids
+from ....references.trigger_ids import unknown_trigger_ids
 from . import AbstractSpookAutomationReferencesRepair
 
 if TYPE_CHECKING:
@@ -34,7 +34,6 @@ class SpookRepair(AbstractSpookAutomationReferencesRepair):
         automation.EVENT_AUTOMATION_RELOADED,
         EVENT_COMPONENT_LOADED,
     }
-    inspect_on_reload = True
 
     unavailable_entity_class = automation.UnavailableAutomationEntity
     entity_label = "automation"

@@ -1,7 +1,4 @@
 /** Chrome 63+, Safari 11.1+ */
-import {VideoRTC} from './video-rtc.js?v=1.9.9';
-import {DigitalPTZ} from './digital-ptz.js?v=3.3.0';
-
 class WebRTCCamera extends VideoRTC {
     /**
      * Step 1. Called by the Hass, when config changed.
@@ -10,7 +7,24 @@ class WebRTCCamera extends VideoRTC {
     setConfig(config) {
         if (!config.url && !config.entity && !config.streams) throw new Error('Missing `url` or `entity` or `streams`');
 
-        if (config.background) this.background = config.background;
+        // Streams are optional, but an empty list breaks stream selection.
+        if (config.streams !== undefined && (!Array.isArray(config.streams) || !config.streams.length)) {
+            throw new Error('`streams` must be a non-empty array');
+        }
+
+        if (config.ice_servers !== undefined && !Array.isArray(config.ice_servers)) {
+            throw new Error('`ice_servers` must be an array');
+        }
+
+        const configJSON = JSON.stringify(config);
+        if (this.configJSON === configJSON) return;
+        this.configJSON = configJSON;
+
+        this.defaultIceServers = this.defaultIceServers || this.pcConfig.iceServers;
+        this.pcConfig.iceServers = config.ice_servers || this.defaultIceServers;
+
+        // Reset background on config updates, but keep playback active in PiP.
+        this.background = !!config.background || !!(this.video && document.pictureInPictureElement === this.video);
 
         if (config.intersection === 0) this.visibilityThreshold = 0;
         else this.visibilityThreshold = config.intersection || 0.75;
@@ -21,13 +35,18 @@ class WebRTCCamera extends VideoRTC {
          *     entity: string,
          *     mode: string,
          *     media: string,
+         *     ice_servers: RTCIceServer[],
          *
          *     streams: Array<{
          *         name: string,
+         *         icon: string,
          *         url: string,
          *         entity: string,
          *         mode: string,
          *         media: string,
+         *         muted: boolean,
+         *         service: string,
+         *         service_data: Object,
          *     }>,
          *
          *     title: string,
@@ -36,6 +55,8 @@ class WebRTCCamera extends VideoRTC {
          *     muted: boolean,
          *     intersection: number,
          *     ui: boolean,
+         *     live_indicator: boolean,
+         *     tap_action: {action: string},
          *     style: string,
          *     background: boolean,
          *
@@ -52,18 +73,20 @@ class WebRTCCamera extends VideoRTC {
          *         touch_drag_pan: boolean,
          *         touch_tap_drag_zoom: boolean,
          *         persist: boolean|string,
+         *         scale: number,
+         *         x: number,
+         *         y: number,
          *     },
          *     ptz:{
          *         opacity: number|string,
          *         service: string,
-         *         data_left, data_up, data_right, data_down, data_zoom_in, data_zoom_out, data_home
+         *         data_left, data_up, data_right, data_down, data_zoom_in, data_zoom_out, data_focus_in, data_focus_out, data_home
          *     },
          *     shortcuts:Array<{ name:string, icon:string }>,
          * }} config
          */
         this.config = Object.assign({
-            mode: config.mse === false ? 'webrtc' : config.webrtc === false ? 'mse' : this.mode,
-            media: this.media,
+            mode: config.mse === false ? 'webrtc' : config.webrtc === false ? 'mse' : undefined,
             streams: [{url: config.url, entity: config.entity}],
             poster_remote: config.poster && (config.poster.indexOf('://') > 0 || config.poster.charAt(0) === '/'),
         }, config);
@@ -72,13 +95,24 @@ class WebRTCCamera extends VideoRTC {
         this.nextStream(false);
 
         this.onhass = [];
+
+        if (this.video) {
+            this.stopLiveIndicator();
+            this.ondisconnect();
+            this.render();
+            this.onconnect();
+            this.startLiveIndicator();
+        }
     }
 
     set hass(hass) {
+        const hadHass = !!this._hass;
         this._hass = hass;
         this.onhass.forEach(fn => fn());
-        // if card in vertical stack - `hass` property assign after `onconnect`
-        // this.onconnect();
+
+        if (!hadHass && hass && this.video && this.isConnected) {
+            this.onconnect();
+        }
     }
 
     get hass() {
@@ -115,10 +149,13 @@ class WebRTCCamera extends VideoRTC {
         const stream = this.config.streams[this.streamID];
         this.config.url = stream.url;
         this.config.entity = stream.entity;
-        this.mode = stream.mode || this.config.mode;
-        this.media = stream.media || this.config.media;
+        this.mode = stream.mode || this.config.mode || 'webrtc,mse,hls,mjpeg';
+        this.media = stream.media || this.config.media || 'video,audio';
+        if (this.video && stream.muted !== undefined) this.video.muted = stream.muted;
+        this.updateStreamUI();
 
         if (reload) {
+            this.onhass.forEach(fn => fn());
             this.ondisconnect();
             setTimeout(() => this.onconnect(), 100); // wait ws.close event
         }
@@ -129,14 +166,49 @@ class WebRTCCamera extends VideoRTC {
         return this.config.streams[this.streamID].name || `S${this.streamID}`;
     }
 
+    connectedCallback() {
+        super.connectedCallback();
+        this.startLiveIndicator();
+    }
+
+    disconnectedCallback() {
+        this.stopLiveIndicator();
+        super.disconnectedCallback();
+    }
+
+    ondisconnect() {
+        const restart = !!this.liveMonitor;
+        this.stopLiveIndicator();
+        super.ondisconnect();
+        if (restart) this.startLiveIndicator();
+    }
+
     oninit() {
         super.oninit();
+        this.render();
+    }
+
+    render() {
+        if (this.digitalPTZ) this.digitalPTZ.destroy();
+        this.digitalPTZ = null;
+        if (this.uiListeners) this.uiListeners.forEach(off => off());
+        this.uiListeners = [];
+        this.liveBadge = null;
+        this.video.controls = true;
+        this.video.style.pointerEvents = '';
+        this.video.removeAttribute('poster');
+
         this.renderMain();
         this.renderDigitalPTZ();
         this.renderPTZ();
         this.renderCustomUI();
         this.renderShortcuts();
         this.renderStyle();
+    }
+
+    listenUI(target, type, listener) {
+        target.addEventListener(type, listener);
+        this.uiListeners.push(() => target.removeEventListener(type, listener));
     }
 
     onconnect() {
@@ -148,34 +220,48 @@ class WebRTCCamera extends VideoRTC {
 
         this.setStatus('Loading..');
 
-        this.hass.callWS({
-            type: 'auth/sign_path', path: '/api/webrtc/ws'
-        }).then(data => {
-            if (this.config.poster && !this.config.poster_remote) {
-                this.video.poster = this.hass.hassUrl(data.path) + '&poster=' + encodeURIComponent(this.config.poster);
+        const signPath = params => {
+            const path = '/api/webrtc/ws?' + new URLSearchParams(params);
+            return this.hass.callWS({type: 'auth/sign_path', path}).then(data => {
+                // Hass returns the query string decoded, which corrupts `#` and `%xx` in stream URLs.
+                // So keep our own encoding and take only the signature (or the embed flag).
+                const signature = data.path.match(/[?&]((authSig|embed)=[^&]*)$/)[1];
+                return this.hass.hassUrl(path + '&' + signature);
+            });
+        };
+
+        const connect = async () => {
+            const {poster, poster_remote, entity, url, server} = this.config;
+
+            if (poster && !poster_remote) {
+                this.video.poster = await signPath({poster});
             }
 
-            this.wsURL = 'ws' + this.hass.hassUrl(data.path).substring(4);
-
-            if (this.config.entity) {
-                this.wsURL += '&entity=' + this.config.entity;
-            } else if (this.config.url) {
-                this.wsURL += '&url=' + encodeURIComponent(this.config.url);
+            const params = {};
+            if (entity) {
+                params.entity = entity;
+            } else if (url) {
+                params.url = url;
             } else {
                 this.setStatus('IMG');
                 return;
             }
 
-            if (this.config.server) {
-                this.wsURL += '&server=' + encodeURIComponent(this.config.server);
+            if (server) {
+                params.server = server;
             }
+
+            const path = await signPath(params);
+            this.wsURL = 'ws' + path.substring(4);
 
             if (super.onconnect()) {
                 this.setStatus('Loading...');
             } else {
                 this.setStatus('error', 'unable to connect');
             }
-        }).catch(er => {
+        };
+
+        connect().catch(er => {
             this.setStatus('error', er);
         });
     }
@@ -208,8 +294,27 @@ class WebRTCCamera extends VideoRTC {
         }
     }
 
+    updateStreamUI() {
+        if (!this.shadowRoot) return;
+
+        const volume = this.querySelector('.volume');
+        if (volume) {
+            volume.icon = this.video.muted ? 'mdi:volume-mute' : 'mdi:volume-high';
+        }
+
+        const stream = this.querySelector('.stream');
+        if (!stream) return;
+
+        const icon = this.config.streams[this.streamID].icon;
+        const el = stream.querySelector('.stream-icon');
+        el.setAttribute('icon', icon || '');
+        el.hidden = !icon;
+        stream.querySelector('.stream-name').textContent = this.streamName;
+        stream.style.display = this.config.streams.length > 1 ? (icon ? 'inline-flex' : 'block') : 'none';
+    }
+
     renderMain() {
-        const shadow = this.attachShadow({mode: 'open'});
+        const shadow = this.shadowRoot || this.attachShadow({mode: 'open'});
         shadow.innerHTML = `
         <style>
             ha-card {
@@ -265,40 +370,69 @@ class WebRTCCamera extends VideoRTC {
         this.querySelector('.ptz-transform').appendChild(this.video);
 
         const mode = this.querySelector('.mode');
-        mode.addEventListener('click', () => this.nextStream(true));
+        mode.addEventListener('click', () => {
+            this.haptic();
+            this.nextStream(true);
+        });
 
-        if (this.config.muted) this.video.muted = true;
+        const stream = this.config.streams[this.streamID];
+        this.video.muted = stream.muted !== undefined ? stream.muted : !!this.config.muted;
         if (this.config.poster_remote) this.video.poster = this.config.poster;
+
+        // without a poster, Android WebView draws its grey play-button placeholder whenever the video has
+        // no frame (before the first one and while switching MSE -> WebRTC). A transparent image hides it;
+        // 300x150 is the default size of an empty video, so the layout while loading stays the same
+        if (!this.config.poster) this.video.poster = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAASwAAACWAQMAAABelSeRAAAABlBMVEUAAAD///+l2Z/dAAAAAXRSTlMAQObYZgAAAB1JREFUeNrtwQENAAAAwqD3T20ON6AAAAAAAODJABbaAAFmMAvYAAAAAElFTkSuQmCC';
+
+        // Fix bug with poster on some browsers
+        // https://github.com/AlexxIT/WebRTC/issues/985
+        this.listenUI(this.video, 'loadeddata', () => {
+            this.video.removeAttribute('poster');
+        });
+    }
+
+    get hasTapAction() {
+        const action = this.config.tap_action && this.config.tap_action.action;
+        return !!(this.config.ui && action && action !== 'none');
     }
 
     renderDigitalPTZ() {
         if (this.config.digital_ptz === false) return;
-        new DigitalPTZ(
+        const options = Object.assign({}, this.config.digital_ptz, {
+            persist_key: this.config.url || this.config.entity,
+        });
+        // Tap actions take priority over double-tap zoom gestures.
+        if (this.hasTapAction) {
+            options.mouse_double_click_zoom = false;
+            options.touch_tap_drag_zoom = false;
+        }
+        this.digitalPTZ = new DigitalPTZ(
             this.querySelector('.player'),
             this.querySelector('.player .ptz-transform'),
             this.video,
-            Object.assign({}, this.config.digital_ptz, {persist_key: this.config.url})
+            options
         );
     }
 
     renderPTZ() {
-        if (!this.config.ptz || !this.config.ptz.service) return;
+        if (!this.config.ptz) return;
 
+        const hasAction = path => this.config.ptz['service_' + path] ||
+            (this.config.ptz.service && this.config.ptz['data_' + path]);
         let hasMove = false;
         let hasZoom = false;
+        let hasFocus = false;
         let hasHome = false;
-        for (const prefix of ['', '_start', '_end', '_long']) {
-            hasMove = hasMove || this.config.ptz['data' + prefix + '_right'];
-            hasMove = hasMove || this.config.ptz['data' + prefix + '_left'];
-            hasMove = hasMove || this.config.ptz['data' + prefix + '_up'];
-            hasMove = hasMove || this.config.ptz['data' + prefix + '_down'];
-
-            hasZoom = hasZoom || this.config.ptz['data' + prefix + '_zoom_in'];
-            hasZoom = hasZoom || this.config.ptz['data' + prefix + '_zoom_out'];
-
-            hasHome = hasHome || this.config.ptz['data' + prefix + '_home'];
+        for (const prefix of ['', 'start_', 'end_', 'long_']) {
+            hasMove = hasMove || hasAction(prefix + 'right') || hasAction(prefix + 'left') ||
+                hasAction(prefix + 'up') || hasAction(prefix + 'down');
+            hasZoom = hasZoom || hasAction(prefix + 'zoom_in') || hasAction(prefix + 'zoom_out');
+            hasFocus = hasFocus || hasAction(prefix + 'focus_in') || hasAction(prefix + 'focus_out');
+            hasHome = hasHome || hasAction(prefix + 'home');
         }
+        if (!hasMove && !hasZoom && !hasFocus && !hasHome) return;
 
+        const opacity = parseFloat(this.config.ptz.opacity);
         const card = this.querySelector('.card');
         card.insertAdjacentHTML('beforebegin', `
             <style>
@@ -311,7 +445,7 @@ class WebRTCCamera extends VideoRTC {
                     flex-direction: column;
                     gap: 10px;
                     transition: opacity .3s ease-in-out;
-                    opacity: ${parseFloat(this.config.ptz.opacity) || 0.4};
+                    opacity: ${Number.isFinite(opacity) ? opacity : 0.4};
                 }
                 .ptz:hover {
                     opacity: 1 !important;
@@ -324,13 +458,18 @@ class WebRTCCamera extends VideoRTC {
                     height: 80px;
                     display: ${hasMove ? 'block' : 'none'};
                 }
-                .ptz-zoom {
+                .ptz-zoom, .ptz-focus {
                     position: relative;
                     width: 80px;
                     height: 40px;
                     background-color: rgba(0, 0, 0, 0.3);
                     border-radius: 4px;
+                }
+                .ptz-zoom {
                     display: ${hasZoom ? 'block' : 'none'};
+                }
+                .ptz-focus {
+                    display: ${hasFocus ? 'block' : 'none'};
                 }
                 .ptz-home {
                     position: relative;
@@ -365,13 +504,13 @@ class WebRTCCamera extends VideoRTC {
                     top: 50%;
                     transform: translateY(-50%);
                 }
-                .zoom_out {
+                .zoom_out, .focus_out {
                     position: absolute;
                     left: 5px;
                     top: 50%;
                     transform: translateY(-50%);
                 }
-                .zoom_in {
+                .zoom_in, .focus_in {
                     position: absolute;
                     right: 5px;
                     top: 50%;
@@ -397,6 +536,10 @@ class WebRTCCamera extends VideoRTC {
                     <ha-icon class="zoom_in" icon="mdi:plus"></ha-icon>
                     <ha-icon class="zoom_out" icon="mdi:minus"></ha-icon>
                 </div>
+                <div class="ptz-focus">
+                    <ha-icon class="focus_in" icon="mdi:arrow-collapse-horizontal" title="Focus in"></ha-icon>
+                    <ha-icon class="focus_out" icon="mdi:arrow-expand-horizontal" title="Focus out"></ha-icon>
+                </div>
                 <div class="ptz-home">
                     <ha-icon class="home" icon="mdi:home"></ha-icon>
                 </div>
@@ -405,17 +548,24 @@ class WebRTCCamera extends VideoRTC {
 
         const template = JSON.stringify(this.config.ptz);
         const handle = path => {
-            if (!this.config.ptz['data_' + path]) return;
+            if (!hasAction(path)) return;
+            const states = this.hass ? this.hass.states : undefined;
             const config = template.indexOf('${') < 0 ? this.config.ptz : JSON.parse(eval('`' + template + '`'));
-            const [domain, service] = config.service.split('.', 2);
-            const data = config['data_' + path];
-            this.hass.callService(domain, service, data);
+            const [domain, service] = (config['service_' + path] || config.service).split('.', 2);
+            const data = config['data_' + path] || {};
+            this.hass.callService(domain, service, data).catch(console.warn);
         };
         const ptz = this.querySelector('.ptz');
+        for (const icon of ptz.querySelectorAll('ha-icon')) {
+            const value = this.config.ptz['icon_' + icon.className];
+            if (value) icon.setAttribute('icon', value);
+        }
         for (const [start, end] of [['touchstart', 'touchend'], ['mousedown', 'mouseup']]) {
             ptz.addEventListener(start, startEvt => {
+                if (!startEvt.target.icon || (start === 'mousedown' && startEvt.button !== 0)) return;
                 const {className} = startEvt.target;
                 startEvt.preventDefault();
+                this.haptic();
                 handle('start_' + className);
                 window.addEventListener(end, endEvt => {
                     endEvt.preventDefault();
@@ -445,7 +595,7 @@ class WebRTCCamera extends VideoRTC {
             return;
         }
 
-        const ts = new Date().toISOString().substring(0, 19).replaceAll('-', '').replaceAll(':', '');
+        const ts = new Date().toISOString().substring(0, 19).replace(/[-:]/g, '');
         a.download = `snapshot_${ts}.jpeg`;
         a.click();
     }
@@ -455,6 +605,41 @@ class WebRTCCamera extends VideoRTC {
 
         this.video.controls = false;
         this.video.style.pointerEvents = 'none';
+
+        if (this.hasTapAction) {
+            const player = this.querySelector('.player');
+            let down;
+            const moved = ev => Math.hypot(ev.clientX - down.clientX, ev.clientY - down.clientY) > 10;
+            const cancel = () => {
+                down = null;
+            };
+
+            player.addEventListener('pointerdown', ev => {
+                down = ev.isPrimary && ev.button === 0 ? ev : null;
+            });
+            player.addEventListener('pointermove', ev => {
+                if (down && ev.pointerId === down.pointerId && moved(ev)) cancel();
+            });
+            player.addEventListener('pointercancel', cancel);
+            player.addEventListener('pointerleave', cancel);
+            player.addEventListener('pointerup', ev => {
+                const tap = down && ev.pointerId === down.pointerId && ev.button === 0 &&
+                    !moved(ev) && ev.timeStamp - down.timeStamp < 400;
+                cancel();
+                if (!tap || !this.hasTapAction) return;
+
+                if (this.config.tap_action.action === 'fullscreen') {
+                    if (fullscreen.style.display !== 'none') fullscreen.click();
+                    return;
+                }
+
+                this.dispatchEvent(new CustomEvent('hass-action', {
+                    bubbles: true,
+                    composed: true,
+                    detail: {config: this.config, action: 'tap'},
+                }));
+            });
+        }
 
         const card = this.querySelector('.card');
         card.insertAdjacentHTML('beforebegin', `
@@ -469,23 +654,51 @@ class WebRTCCamera extends VideoRTC {
                     position: absolute;
                     left: 5px;
                     right: 5px;
-                    bottom: 5px;
+                    bottom: 2px;
                     display: flex;
+                    align-items: center;
+                }
+                .controls > ha-icon, .controls > .stream {
+                    padding: 6px 6px;
+                    border-radius: 18px;
+                    -webkit-tap-highlight-color: transparent;
+                }
+                .controls > ha-icon:active, .controls > .stream:active {
+                    background-color: rgba(255, 255, 255, 0.25);
+                }
+                .controls > ha-icon {
+                    flex: none;
+                    line-height: 0;
                 }
                 .space {
-                    width: 100%;
+                    flex: 1;
                 }
                 .volume {
                     display: none;
                 }
                 .stream {
-                    padding-top: 2px;
-                    margin-left: 2px;
+                    min-width: 0;
                     font-weight: 400;
                     font-size: 20px;
                     color: white;
                     display: none;
                     cursor: pointer;
+                    align-items: center;
+                    line-height: 24px;
+                }
+                .stream-name {
+                    min-width: 0;
+                    display: block;
+                    white-space: nowrap;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
+                }
+                .stream-icon {
+                    flex: none;
+                    margin-right: 2px;
+                }
+                .stream-icon[hidden] {
+                    display: none;
                 }
             </style>
         `);
@@ -496,7 +709,10 @@ class WebRTCCamera extends VideoRTC {
                     <ha-icon class="fullscreen" icon="mdi:fullscreen"></ha-icon>
                     <ha-icon class="screenshot" icon="mdi:floppy"></ha-icon>
                     <ha-icon class="pictureinpicture" icon="mdi:picture-in-picture-bottom-right"></ha-icon>
-                    <span class="stream">${this.streamName}</span>
+                    <span class="stream">
+                        <ha-icon class="stream-icon" hidden></ha-icon>
+                        <span class="stream-name"></span>
+                    </span>
                     <span class="space"></span>
                     <ha-icon class="play" icon="mdi:play"></ha-icon>
                     <ha-icon class="volume" icon="mdi:volume-high"></ha-icon>
@@ -507,19 +723,21 @@ class WebRTCCamera extends VideoRTC {
         const video = this.video;
 
         const fullscreen = this.querySelector('.fullscreen');
+        let requestFullscreen = () => this.requestFullscreen();
         if (this.requestFullscreen) {
-            this.addEventListener('fullscreenchange', () => {
-                fullscreen.icon = document.fullscreenElement ? 'mdi:fullscreen-exit' : 'mdi:fullscreen';
+            this.listenUI(this, 'fullscreenchange', () => {
+                fullscreen.icon = this.getRootNode().fullscreenElement === this ? 'mdi:fullscreen-exit' : 'mdi:fullscreen';
             });
         } else if (video.webkitEnterFullscreen) {
-            this.requestFullscreen = () => new Promise((resolve, reject) => {
+            requestFullscreen = () => new Promise((resolve, reject) => {
                 try {
                     video.webkitEnterFullscreen();
+                    resolve();
                 } catch (e) {
                     reject(e);
                 }
             });
-            video.addEventListener('webkitendfullscreen', () => {
+            this.listenUI(video, 'webkitendfullscreen', () => {
                 setTimeout(() => this.play(), 1000); // fix bug in iOS
             });
         } else {
@@ -527,12 +745,13 @@ class WebRTCCamera extends VideoRTC {
         }
 
         const pip = this.querySelector('.pictureinpicture');
-        if (video.requestPictureInPicture) {
-            video.addEventListener('enterpictureinpicture', () => {
+        // Android WebView (the HA app) has the method but refuses it; pictureInPictureEnabled tells the truth
+        if (video.requestPictureInPicture && document.pictureInPictureEnabled) {
+            this.listenUI(video, 'enterpictureinpicture', () => {
                 pip.icon = 'mdi:rectangle';
                 this.background = true;
             });
-            video.addEventListener('leavepictureinpicture', () => {
+            this.listenUI(video, 'leavepictureinpicture', () => {
                 pip.icon = 'mdi:picture-in-picture-bottom-right';
                 this.background = this.config.background;
                 this.play();
@@ -541,57 +760,74 @@ class WebRTCCamera extends VideoRTC {
             pip.style.display = 'none';
         }
 
-        const ui = this.querySelector('.ui');
-        ui.addEventListener('click', ev => {
+        const stream = this.querySelector('.stream');
+        const controls = this.querySelector('.controls');
+        controls.addEventListener('click', ev => {
+            const isStream = stream.contains(ev.target);
             const icon = ev.target.icon;
-            if (icon === 'mdi:play') {
-                this.play();
-            } else if (icon === 'mdi:volume-mute') {
-                video.muted = false;
-            } else if (icon === 'mdi:volume-high') {
-                video.muted = true;
-            } else if (icon === 'mdi:fullscreen') {
-                this.requestFullscreen().catch(console.warn);
-            } else if (icon === 'mdi:fullscreen-exit') {
-                document.exitFullscreen().catch(console.warn);
+            if (isStream || icon) this.haptic();
+            if (isStream) {
+                this.nextStream(true);
+                const value = this.config.streams[this.streamID];
+                if (value.service && this.hass) {
+                    const [domain, name] = value.service.split('.');
+                    this.hass.callService(domain, name, value.service_data || {}).catch(console.warn);
+                }
+                return;
+            }
+            if (icon === 'mdi:play' || icon === 'mdi:pause') {
+                if (video.paused) this.play();
+                else video.pause();
+            } else if (icon === 'mdi:volume-mute' || icon === 'mdi:volume-high') {
+                video.muted = !video.muted;
+            } else if (icon === 'mdi:fullscreen' || icon === 'mdi:fullscreen-exit') {
+                if (this.getRootNode().fullscreenElement === this) {
+                    document.exitFullscreen().catch(console.warn);
+                } else {
+                    requestFullscreen().catch(console.warn);
+                }
             } else if (icon === 'mdi:floppy') {
                 this.saveScreenshot();
             } else if (icon === 'mdi:picture-in-picture-bottom-right') {
                 video.requestPictureInPicture().catch(console.warn);
             } else if (icon === 'mdi:rectangle') {
                 document.exitPictureInPicture().catch(console.warn);
-            } else if (ev.target.className === 'stream') {
-                this.nextStream(true);
-                ev.target.innerText = this.streamName;
             }
         });
 
         const spinner = this.querySelector('.spinner');
-        video.addEventListener('waiting', () => {
+        this.listenUI(video, 'waiting', () => {
             spinner.style.display = 'block';
         });
-        video.addEventListener('playing', () => {
+        this.listenUI(video, 'playing', () => {
             spinner.style.display = 'none';
         });
 
         const play = this.querySelector('.play');
-        video.addEventListener('play', () => {
-            play.style.display = 'none';
-        });
-        video.addEventListener('pause', () => {
-            play.style.display = 'block';
-        });
+        const updatePlay = () => {
+            play.icon = video.paused ? 'mdi:play' : 'mdi:pause';
+        };
+        this.listenUI(video, 'play', updatePlay);
+        this.listenUI(video, 'pause', updatePlay);
+        updatePlay();
 
         const volume = this.querySelector('.volume');
-        video.addEventListener('loadeddata', () => {
+        this.listenUI(video, 'loadeddata', () => {
             volume.style.display = this.hasAudio ? 'block' : 'none';
         });
-        video.addEventListener('volumechange', () => {
+        this.listenUI(video, 'volumechange', () => {
             volume.icon = video.muted ? 'mdi:volume-mute' : 'mdi:volume-high';
         });
 
-        const stream = this.querySelector('.stream');
-        stream.style.display = this.config.streams.length > 1 ? 'block' : 'none';
+        this.updateStreamUI();
+    }
+
+    haptic() {
+        this.dispatchEvent(new CustomEvent('haptic', {
+            detail: 'selection',
+            bubbles: true,
+            composed: true,
+        }));
     }
 
     renderShortcuts() {
@@ -612,6 +848,8 @@ class WebRTCCamera extends VideoRTC {
         const shortcuts = this.querySelector('.shortcuts');
         shortcuts.addEventListener('click', ev => {
             const value = this.config.shortcuts[ev.target.dataset.index];
+            if (!value) return;
+            if (value.more_info !== undefined || value.service !== undefined || value.action === 'fire-dom-event') this.haptic();
             if (value.more_info !== undefined) {
                 const event = new Event('hass-more-info', {
                     bubbles: true,
@@ -621,17 +859,130 @@ class WebRTCCamera extends VideoRTC {
                 event.detail = {entityId: value.more_info};
                 ev.target.dispatchEvent(event);
             }
-            if (value.service !== undefined) {
+            if (value.action === 'fire-dom-event') {
+                ev.target.dispatchEvent(new CustomEvent('ll-custom', {
+                    bubbles: true,
+                    composed: true,
+                    detail: value,
+                }));
+            } else if (value.service !== undefined) {
                 const [domain, name] = value.service.split('.');
-                this.hass.callService(domain, name, value.service_data || {});
+                this.hass.callService(domain, name, value.service_data || {}).catch(console.warn);
             }
         });
 
         this.renderTemplate('shortcuts', () => {
-            shortcuts.innerHTML = this.config.shortcuts.map((value, index) => `
+            const innerHTML = this.config.shortcuts.map((value, index) => `
                 <ha-icon data-index="${index}" icon="${value.icon}" title="${value.name}"></ha-icon>
             `).join('');
+
+            if (shortcuts.innerHTML !== innerHTML) {
+                shortcuts.innerHTML = innerHTML;
+            }
         });
+    }
+
+    startLiveIndicator() {
+        if (!this.config.live_indicator) return this.stopLiveIndicator();
+        if (!this.isConnected || this.liveMonitor) return;
+
+        if (!this.liveBadge) {
+            this.shadowRoot.querySelector('style').insertAdjacentHTML('afterend', `
+                <style>
+                    .live-indicator {
+                        position: absolute;
+                        bottom: 5px;
+                        left: 50%;
+                        transform: translateX(-50%);
+                        padding: 3px 8px;
+                        border-radius: 4px;
+                        background: rgba(0, 0, 0, 0.75);
+                        font-weight: bold;
+                        white-space: nowrap;
+                        pointer-events: none;
+                        z-index: 1;
+                    }
+                </style>
+            `);
+            this.querySelector('.card').insertAdjacentHTML('beforeend', '<div class="live-indicator"></div>');
+            this.liveBadge = this.querySelector('.live-indicator');
+        }
+
+        const video = this.video, badge = this.liveBadge;
+        badge.hidden = false;
+        const frames = () => {
+            if (video.getVideoPlaybackQuality) {
+                const q = video.getVideoPlaybackQuality();
+                return q.totalVideoFrames - q.droppedVideoFrames;
+            }
+            return (video.webkitDecodedFrameCount || 0) - (video.webkitDroppedFrameCount || 0);
+        };
+        let count = frames(), lastFrame = -Infinity, snapshot = false;
+        let statsPC = null, jitter = null, pending = false;
+
+        // MJPEG and MP4 snapshots are rendered using the video poster.
+        const observer = new MutationObserver(() => {
+            if (this.wsState === WebSocket.OPEN && video.poster.startsWith('data:image/jpeg;base64,')) {
+                lastFrame = performance.now();
+                snapshot = true;
+            }
+        });
+        observer.observe(video, {attributes: true, attributeFilter: ['poster']});
+
+        const update = () => {
+            const total = frames();
+            if (!video.paused && total > count) {
+                lastFrame = performance.now();
+                snapshot = false;
+            }
+            count = total;
+            const age = (performance.now() - lastFrame) / 1000;
+            const live = age < 3;
+            const pc = !snapshot && this.pcState === WebSocket.OPEN ? this.pc : null;
+            if (pc !== statsPC) {
+                statsPC = pc;
+                jitter = null;
+            }
+            // Mean jitter buffer delay for the current video receiver, not camera latency.
+            if (live && pc && !pending) {
+                pending = true;
+                pc.getStats().then(stats => {
+                    if (pc !== statsPC) return;
+                    jitter = null;
+                    stats.forEach(r => {
+                        if (r.type === 'inbound-rtp' && (r.kind || r.mediaType) === 'video' &&
+                            r.jitterBufferEmittedCount && Number.isFinite(r.jitterBufferDelay)) {
+                            jitter = r.jitterBufferDelay / r.jitterBufferEmittedCount;
+                        }
+                    });
+                }).catch(() => {
+                    if (pc === statsPC) jitter = null;
+                }).then(() => {
+                    pending = false;
+                });
+            }
+            const ranges = video.buffered;
+            const buffer = pc ? jitter : !snapshot && ranges.length ?
+                Math.max(0, ranges.end(ranges.length - 1) - video.currentTime) : null;
+            badge.style.color = live ? '#3bd16f' : '#ff4040';
+            badge.title = live && buffer !== null ? 'Estimated player buffer delay' : 'Time since last detected frame';
+            badge.textContent = live ? `LIVE · ${(buffer === null ? age : buffer).toFixed(2)}s` :
+                Number.isFinite(age) ? `NOT LIVE · ${Math.floor(age)}s` : 'NOT LIVE';
+        };
+        update();
+        const timer = setInterval(update, 1000);
+        this.liveMonitor = () => {
+            clearInterval(timer);
+            observer.disconnect();
+            statsPC = null;
+            badge.hidden = true;
+        };
+    }
+
+    stopLiveIndicator() {
+        if (!this.liveMonitor) return;
+        this.liveMonitor();
+        this.liveMonitor = null;
     }
 
     renderStyle() {
@@ -642,7 +993,9 @@ class WebRTCCamera extends VideoRTC {
         card.insertAdjacentElement('beforebegin', style);
 
         this.renderTemplate('style', () => {
-            style.innerText = this.config.style;
+            if (style.textContent !== this.config.style) {
+                style.textContent = this.config.style;
+            }
         });
     }
 
@@ -655,7 +1008,8 @@ class WebRTCCamera extends VideoRTC {
             const render = () => {
                 try {
                     const states = this.hass ? this.hass.states : undefined;
-                    this.config[name] = JSON.parse(eval('`' + template + '`'));
+                    const value = eval('`' + template + '`');
+                    this.config[name] = typeof config === 'string' ? value : JSON.parse(value);
                     renderHTML();
                 } catch (e) {
                     console.debug(e);
@@ -677,7 +1031,9 @@ class WebRTCCamera extends VideoRTC {
     }
 }
 
-customElements.define('webrtc-camera', WebRTCCamera);
+if (!customElements.get('webrtc-camera')) {
+    customElements.define('webrtc-camera', WebRTCCamera);
+}
 
 const card = {
     type: 'webrtc-camera',
@@ -686,6 +1042,7 @@ const card = {
     description: 'WebRTC camera allows you to view the stream of almost any camera without delay',
 };
 // Apple iOS 12 doesn't support `||=`
-if (window.customCards) window.customCards.push(card);
-else window.customCards = [card];
-
+if (!window.customCards) window.customCards = [];
+if (!window.customCards.some(item => item.type === card.type)) {
+    window.customCards.push(card);
+}

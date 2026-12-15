@@ -13,7 +13,9 @@ from homeassistant.const import Platform
 DOMAIN = "bambu_lab"
 ENTRY_TYPE = "entry_type"
 ENTRY_TYPE_MAKERWORLD = "makerworld"
+ENTRY_TYPE_FILAMENT_INVENTORY = "filament_inventory"
 MAKERWORLD_DATA = f"{DOMAIN}_makerworld"
+FILAMENT_INVENTORY_DATA = f"{DOMAIN}_filament_inventory"
 BRAND = "Bambu Lab"
 URL_BASE = "/bambu_lab"
 
@@ -24,6 +26,16 @@ SERVICE_CALL_EVENT = "bambu_lab_service_call"
 # hass.data[DOMAIN] key holding the pending service calls, by the id sent in the event data.
 SERVICE_CALL_FUTURES = "service_call_futures"
 SERVICE_CALL_ID = "service_call_id"
+
+# file_type values accepted by the clear_file_cache service.
+CLEAR_FILE_CACHE_PRINTS = "prints"
+CLEAR_FILE_CACHE_TIMELAPSE = "timelapse"
+CLEAR_FILE_CACHE_ALL = "all"
+CLEAR_FILE_CACHE_TYPES = (CLEAR_FILE_CACHE_PRINTS, CLEAR_FILE_CACHE_TIMELAPSE, CLEAR_FILE_CACHE_ALL)
+
+# Default total size limit (MB) for the print cache offered when a printer is added.
+# Existing printers without the option keep a count-only limit (0 = no size limit).
+DEFAULT_PRINT_CACHE_MAX_MB = 2048
 
 # Options key mapping AMS serial -> switch entity_id of the smart plug powering an
 # external AMS heater or dryer (e.g. SUNLU AMS Heater, EIBOS Series X).
@@ -43,13 +55,18 @@ PLATFORMS = (
     Platform.UPDATE,
 )
 
+# The ha-bambulab-cards release workflow rewrites this list with json.dumps, so
+# it keeps that layout. Ruff formatting it would fail every frontend sync PR.
+# fmt: off
 BAMBU_LAB_CARDS = [
     {
         'name': 'Bambu Lab Cards',
         'filename': 'ha-bambulab-cards.js',
-        'version': '0.8.5'
+        'version': '1.0.3'
     }
 ]
+# fmt: on
+
 
 class Options(IntEnum):
     CAMERA = 1,
@@ -63,7 +80,6 @@ OPTION_NAME = {
 }
 
 # Filament inventory ("Filament Manager") options.
-OPTION_ENABLE_FILAMENT_INVENTORY = "enable_filament_inventory"
 OPTION_FILAMENT_INVENTORY_INTERVAL = "filament_inventory_interval"
 DEFAULT_FILAMENT_INVENTORY_INTERVAL = 60  # minutes
 

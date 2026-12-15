@@ -11,7 +11,7 @@ from homeassistant.const import (
     EVENT_SERVICE_REMOVED,
 )
 
-from ....action_extraction import (
+from ....references.action_extraction import (
     ConfigEntryFields,
     async_get_config_entry_fields,
     unknown_config_entries,
@@ -38,7 +38,7 @@ class SpookRepair(AbstractSpookEntityComponentUnknownReferencesRepair):
         EVENT_SERVICE_REMOVED,
     }
     inspect_config_entry_changed = True
-    inspect_on_reload = True
+    inspect_on_entity_added_or_removed = "script"
 
     unavailable_entity_class = script.UnavailableScriptEntity
     entity_label = "script"

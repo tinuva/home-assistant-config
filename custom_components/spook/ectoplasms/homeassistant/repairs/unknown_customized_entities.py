@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from homeassistant.const import EVENT_CORE_CONFIG_UPDATE, EVENT_HOMEASSISTANT_STARTED
+from homeassistant.const import EVENT_CORE_CONFIG_UPDATE
 from homeassistant.core_config import DATA_CUSTOMIZE
 from homeassistant.helpers import entity_registry as er
 
+from ....base.customize_reloads import async_follow_customize_reloads
 from ....const import LOGGER
-from ....entity_filtering import async_filter_known_entity_ids, async_get_all_entity_ids
-from ....entity_suggestions import async_describe_unknown_entities
-from ....repairs import AbstractSpookRepair
+from ....references.entity_filtering import (
+    async_filter_known_entity_ids,
+    async_get_all_entity_ids,
+)
+from ....references.entity_suggestions import async_describe_unknown_entities
+from ....repairs import LOOK_AT_LEAST_DAILY, AbstractSpookRepair
 
 
 class SpookRepair(AbstractSpookRepair):
@@ -24,21 +28,28 @@ class SpookRepair(AbstractSpookRepair):
     domain = "homeassistant"
     repair = "unknown_customized_entities"
     inspect_events = {
-        EVENT_HOMEASSISTANT_STARTED,
         EVENT_CORE_CONFIG_UPDATE,
         er.EVENT_ENTITY_REGISTRY_UPDATED,
     }
+    inspect_interval = LOOK_AT_LEAST_DAILY
     # An entity a script sets after startup never reaches the registry, so
     # without this its customization stayed reported long after it arrived.
     # #1622.
     inspect_on_entity_added_or_removed = True
     automatically_clean_up_issues = True
 
+    async def async_activate(self) -> None:
+        """Look again once `customize:` was read again."""
+        await super().async_activate()
+        self._event_subs.add(
+            async_follow_customize_reloads(
+                self.hass, self.inspect_debouncer.async_schedule_call
+            )
+        )
+
     async def async_inspect(self) -> None:
         """Trigger an inspection."""
         LOGGER.debug("Spook is inspecting: %s", self.repair)
-
-        self.possible_issue_ids.add(self.repair)
 
         if not (customize := self.hass.data.get(DATA_CUSTOMIZE)):
             return  # No customizations at all.

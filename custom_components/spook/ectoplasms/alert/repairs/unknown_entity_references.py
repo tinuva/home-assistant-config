@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.alert.const import DOMAIN
@@ -10,7 +11,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
 
 from ....const import LOGGER
-from ....entity_suggestions import async_describe_unknown_entities
+from ....references.entity_suggestions import async_describe_unknown_entities
 from ....repairs import AbstractSpookRepair
 from ..configuration import async_get_alert_configurations
 
@@ -36,8 +37,20 @@ class SpookRepair(AbstractSpookRepair):
         EVENT_COMPONENT_LOADED,
         er.EVENT_ENTITY_REGISTRY_UPDATED,
     }
-    inspect_on_reload = True
     automatically_clean_up_issues = True
+    # Kept out by Spook's own list, by the alert's entity ID. Never by its
+    # label: Home Assistant gives an alert no unique ID, so it has no
+    # registry entry to carry one. For the same reason no device, area or
+    # floor reaches it.
+    excluded_by_label = "entity"
+    references_kind = "entity"
+    excluded_by = ("entity",)
+
+    # A configuration that could not be read is read again on the next look,
+    # and nothing about a broken file says when that is. Once a day, so it
+    # is not left to whatever happens to come along. Cheap, as a read that
+    # worked is kept for the rest of the run.
+    inspect_interval = timedelta(days=1)
 
     def __init__(self, hass: HomeAssistant) -> None:
         """Initialize the repair."""
@@ -52,11 +65,10 @@ class SpookRepair(AbstractSpookRepair):
         # the entity registry hearing about it. Registry events alone would
         # miss both the moment it breaks and the moment it recovers.
         #
-        # Narrowed to the entities some alert actually watches, because an
-        # inspection here re-reads the configuration from disk. The sibling
-        # repairs filter on add/remove alone, but they only walk objects
-        # already in memory. The set comes from the last inspection, so a
-        # newly watched entity is picked up by the reload that introduced it.
+        # Narrowed to the entities some alert actually watches: one coming or
+        # going anywhere else changes nothing here. The set comes from the
+        # last inspection, and alerts cannot be reloaded, so it holds every
+        # entity a running alert watches.
         @callback
         def _watched_entity_changed(event_data: Mapping[str, Any]) -> bool:
             """Return if a watched state entity was added or removed."""
@@ -92,8 +104,6 @@ class SpookRepair(AbstractSpookRepair):
         }
 
         for alert in alerts:
-            self.possible_issue_ids.add(alert.entity_id)
-
             watched = alert.watched_entity_id
             if not watched:
                 continue

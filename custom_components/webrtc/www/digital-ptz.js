@@ -34,10 +34,7 @@ export class DigitalPTZ {
     this.transformEl = transformEl;
     this.videoEl = videoEl;
     this.options = Object.assign({}, DEFAULT_OPTIONS, options);
-    this.transform = new Transform({
-      persist_key: this.options.persist_key,
-      persist: this.options.persist,
-    });
+    this.transform = new Transform(this.options);
     const o = this.options;
     const gestureParam = {
       containerEl: this.containerEl,
@@ -52,6 +49,7 @@ export class DigitalPTZ {
     if (o.touch_drag_pan) h.push(startTouchDragPan(gestureParam));
     if (o.touch_pinch_zoom) h.push(startTouchPinchZoom(gestureParam));
     this.videoEl.addEventListener("loadedmetadata", this.recomputeRects);
+    this.videoEl.addEventListener("loadeddata", this.recomputeRects);
     this.resizeObserver = new ResizeObserver(this.recomputeRects);
     this.resizeObserver.observe(this.containerEl);
     this.recomputeRects();
@@ -59,6 +57,7 @@ export class DigitalPTZ {
   destroy() {
     for (const off of this.offHandles) off();
     this.videoEl.removeEventListener("loadedmetadata", this.recomputeRects);
+    this.videoEl.removeEventListener("loadeddata", this.recomputeRects);
     this.resizeObserver.unobserve(this.containerEl);
   }
 }
@@ -69,8 +68,8 @@ const preventScroll = (e) => {
   e.stopImmediatePropagation();
 };
 const getCenter = (touches) => ({
-  x: (touches[0].pageX + touches[1].pageX) / 2,
-  y: (touches[0].pageY + touches[1].pageY) / 2,
+  x: (touches[0].clientX + touches[1].clientX) / 2,
+  y: (touches[0].clientY + touches[1].clientY) / 2,
 });
 const getSpread = (touches) =>
   Math.hypot(
@@ -84,6 +83,7 @@ function startTouchPinchZoom({ containerEl, transform, render }) {
     let lastTouches = downEvent.touches;
     const onTouchMove = (moveEvent) => {
       const newTouches = moveEvent.touches;
+      if (newTouches.length !== 2) return;
       const oldCenter = getCenter(lastTouches);
       const newCenter = getCenter(newTouches);
       const dx = newCenter.x - oldCenter.x;
@@ -91,8 +91,9 @@ function startTouchPinchZoom({ containerEl, transform, render }) {
       transform.move(dx, dy);
       const oldSpread = getSpread(lastTouches);
       const newSpread = getSpread(newTouches);
-      const zoom = newSpread / oldSpread;
-      transform.zoomAtCoords(zoom, newCenter.x, newCenter.y);
+      if (oldSpread > 0 && newSpread > 0) {
+        transform.zoomAtCoords(newSpread / oldSpread, newCenter.x, newCenter.y);
+      }
       lastTouches = moveEvent.touches;
       render();
       preventScroll(moveEvent);
@@ -143,7 +144,7 @@ function startTouchTapDragZoom({ containerEl, transform, render }) {
 function startMouseWheel({ containerEl, transform, render }) {
   const onWheel = (e) => {
     const zoom = 1 - e.deltaY / 1000;
-    transform.zoomAtCoords(zoom, e.pageX, e.pageY);
+    transform.zoomAtCoords(zoom, e.clientX, e.clientY);
     render();
     preventScroll(e);
   };
@@ -154,12 +155,14 @@ function startDoubleClickZoom({ containerEl, transform, render }) {
   let lastDown = 0;
   let clicks = 0;
   const onDown = (downEvent) => {
+    if (downEvent.button !== 0) return;
     const isFastClick = downEvent.timeStamp - lastDown < DBL_CLICK_MS;
     lastDown = downEvent.timeStamp;
     if (!isFastClick) clicks = 0;
     clicks++;
     if (clicks !== 2) return;
     const onUp = (upEvent) => {
+      if (upEvent.button !== 0) return;
       const isQuickRelease = upEvent.timeStamp - lastDown < DBL_CLICK_MS;
       const dist = Math.hypot(
         upEvent.pageX - downEvent.pageX,
@@ -167,7 +170,7 @@ function startDoubleClickZoom({ containerEl, transform, render }) {
       );
       if (!isQuickRelease || dist > 20) return;
       const zoom = transform.scale == 1 ? 2 : 0.01;
-      transform.zoomAtCoords(zoom, upEvent.pageX, upEvent.pageY);
+      transform.zoomAtCoords(zoom, upEvent.clientX, upEvent.clientY);
       render(true);
     };
     window.addEventListener("mouseup", onUp, { once: true });
@@ -182,8 +185,10 @@ function startGesturePan({ containerEl, transform, render }, type) {
       : ["touchstart", "touchmove", "touchend"];
   const isTouchEvent = ev => 'TouchEvent' in window && ev instanceof TouchEvent;
   const onDown = (downEvt) => {
+    if (type === "mouse" && downEvt.button !== 0) return;
     let last = isTouchEvent(downEvt) ? downEvt.touches[0] : downEvt;
     const onMove = (moveEvt) => {
+      if (type === "mouse" && !(moveEvt.buttons & 1)) return onUp();
       if (isTouchEvent(moveEvt) && moveEvt.touches.length !== 1) return;
       const curr = isTouchEvent(moveEvt) ? moveEvt.touches[0] : moveEvt;
       transform.move(curr.pageX - last.pageX, curr.pageY - last.pageY);
@@ -192,8 +197,11 @@ function startGesturePan({ containerEl, transform, render }, type) {
       if (transform.scale !== 1) preventScroll(moveEvt);
     };
     containerEl.addEventListener(moveName, onMove);
-    const onUp = () => containerEl.removeEventListener(moveName, onMove);
-    window.addEventListener(upName, onUp, { once: true });
+    const onUp = () => {
+      containerEl.removeEventListener(moveName, onMove);
+      window.removeEventListener(upName, onUp, type === "mouse");
+    };
+    window.addEventListener(upName, onUp, { once: true, capture: type === "mouse" });
   };
   containerEl.addEventListener(downName, onDown);
   return () => containerEl.removeEventListener(downName, onDown);
@@ -208,7 +216,8 @@ function startMouseDragPan(params) {
 const PERSIST_KEY_PREFIX = "webrtc-digital-ptc:";
 const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
 function getTransformedDimensions(video) {
-  const { videoWidth, videoHeight } = video;
+  const videoWidth = video.videoWidth || (video.poster && video.clientWidth);
+  const videoHeight = video.videoHeight || (video.poster && video.clientHeight);
   if (!videoHeight || !videoWidth) return undefined;
   var transform = window.getComputedStyle(video).getPropertyValue("transform");
   const match = transform.match(/matrix\((.+)\)/);
@@ -228,9 +237,9 @@ function getTransformedDimensions(video) {
 }
 class Transform {
   constructor(settings) {
-    this.scale = 1;
-    this.x = 0;
-    this.y = 0;
+    this.scale = Number.isFinite(settings.scale) ? clamp(settings.scale, 1, MAX_ZOOM) : 1;
+    this.x = Number.isFinite(settings.x) ? settings.x : 0;
+    this.y = Number.isFinite(settings.y) ? settings.y : 0;
     this.loadPersistedTransform = () => {
       const { persist_key, persist } = this.settings;
       if (!persist) return;
@@ -246,18 +255,18 @@ class Transform {
         this.y = loaded.y;
         this.scale = loaded.scale;
       } catch (e) {
-        delete localStorage[persist_key];
+        // Storage may be unavailable or contain invalid data.
       }
     };
     this.persistTransform = () => {
       const { persist_key, persist } = this.settings;
       if (!persist) return;
       const { x, y, scale } = this;
-      localStorage[persist_key] = JSON.stringify({
-        x,
-        y,
-        scale,
-      });
+      try {
+        localStorage[persist_key] = JSON.stringify({ x, y, scale });
+      } catch (e) {
+        // Storage may be unavailable or full.
+      }
     };
     this.settings = Object.assign(Object.assign({}, settings), {
       persist_key: PERSIST_KEY_PREFIX + settings.persist_key,
@@ -272,6 +281,7 @@ class Transform {
       // The card will get size shortly and the size observer will call this function again.
       return;
     }
+    this.containerEl = containerEl;
     this.containerRect = containerRect;
     const transformed = getTransformedDimensions(videoEl);
     if (!transformed) {
@@ -324,17 +334,15 @@ class Transform {
     this.scale *= zoom;
     this.scale = clamp(this.scale, 1, MAX_ZOOM);
     zoom = this.scale / oldScale;
-    x = x - this.containerRect.x - this.containerRect.width / 2;
-    y = y - this.containerRect.y - this.containerRect.height / 2;
+    const rect = this.containerEl.getBoundingClientRect();
+    x = x === undefined ? 0 : x - rect.x - rect.width / 2;
+    y = y === undefined ? 0 : y - rect.y - rect.height / 2;
     const dx = x - this.x * this.videoRect.width;
     const dy = y - this.y * this.videoRect.height;
     this.move(dx * (1 - zoom), dy * (1 - zoom));
   }
   zoom(zoom) {
-    if (!this.containerRect || !this.videoRect) return;
-    const x = this.containerRect.width / 2;
-    const y = this.containerRect.height / 2;
-    this.zoomAtCoords(zoom, x, y);
+    this.zoomAtCoords(zoom);
   }
   render() {
     if (!this.videoRect) return "";

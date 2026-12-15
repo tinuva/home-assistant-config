@@ -2,27 +2,34 @@ import asyncio
 import logging
 import time
 import uuid
+from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlencode, urljoin
 
 import voluptuous as vol
 from aiohttp import web
-from aiohttp.web_exceptions import HTTPUnauthorized, HTTPGone, HTTPNotFound
+from aiohttp.web_exceptions import HTTPForbidden, HTTPGone, HTTPNotFound
+from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components.binary_sensor import HomeAssistant  # fix tests
 from homeassistant.components.camera import async_get_stream_source, async_get_image
 from homeassistant.components.http import HomeAssistantView
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.components.http.const import KEY_HASS_USER
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import ATTR_ENTITY_ID, CONF_URL, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import ServiceCall
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.network import get_url
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.template import Template
 
 from . import utils
 from .utils import DOMAIN, Server
 
 _LOGGER = logging.getLogger(__name__)
+
+CONF_ALLOW_UNSAFE_URLS = "allow_unsafe_urls"
+CONF_ALLOW_UNSAFE_SERVER = "allow_unsafe_server"
 
 CREATE_LINK_SCHEMA = vol.Schema(
     {
@@ -56,17 +63,18 @@ HLS_SESSION = str(uuid.uuid4())
 
 
 async def async_setup(hass: HomeAssistant, config: dict):
-    # 1. Serve lovelace card
+    # 1. Serve lovelace card and embed page
     path = Path(__file__).parent / "www"
-    for name in ("video-rtc.js", "webrtc-camera.js", "digital-ptz.js"):
-        await utils.register_static_path(hass, "/webrtc/" + name, str(path / name))
+
+    content, version = await hass.async_add_executor_job(build_frontend, path)
+    # Use HomeAssistantView to enable CORS support for Chromecast.
+    hass.http.register_view(FrontendView(content))
 
     # 2. Add card to resources
-    version = getattr(hass.data["integrations"][DOMAIN], "version", 0)
-    await utils.init_resource(hass, "/webrtc/webrtc-camera.js", str(version))
+    await utils.init_resource(hass, "/webrtc/webrtc-camera.js", version)
 
     # 3. Serve html page
-    await utils.register_static_path(hass, "/webrtc/embed", str(path / "embed.html"))
+    hass.http.register_view(EmbedView(path / "embed.html"))
 
     # 4. Serve WebSocket API
     hass.http.register_view(WebSocketView)
@@ -110,8 +118,10 @@ async def async_setup(hass: HomeAssistant, config: dict):
             call.data.get("force", False),
         )
 
-    hass.services.async_register(DOMAIN, "create_link", create_link, CREATE_LINK_SCHEMA)
-    hass.services.async_register(DOMAIN, "dash_cast", dash_cast, DASH_CAST_SCHEMA)
+    async_register_admin_service(
+        hass, DOMAIN, "create_link", create_link, CREATE_LINK_SCHEMA
+    )
+    async_register_admin_service(hass, DOMAIN, "dash_cast", dash_cast, DASH_CAST_SCHEMA)
 
     return True
 
@@ -124,28 +134,38 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     if not go_url:
         go_url = await utils.check_go2rtc(hass)
 
-    if go_url:
+    if not go_url:
+        # 3. Serve go2rtc binary manually
+        binary = await hass.async_add_executor_job(utils.validate_binary, hass)
+        if not binary:
+            return False
+
+        hass.data[DOMAIN] = server = Server(binary)
+        server.start()
+
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, server.stop)
+    else:
         # netloc example: admin:admin@192.168.1.123:1984
         hass.data[DOMAIN] = go_url
-        return True
 
-    # 3. Serve go2rtc binary manually
-    binary = await hass.async_add_executor_job(utils.validate_binary, hass)
-    if not binary:
-        return False
-
-    hass.data[DOMAIN] = server = Server(binary)
-    server.start()
-
-    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, server.stop)
+    # Apply options after successful setup and keep them up to date.
+    WebSocketView.set_options(entry.options)
+    entry.async_on_unload(entry.add_update_listener(async_update_options))
 
     return True
+
+
+async def async_update_options(hass: HomeAssistant, entry: ConfigEntry):
+    # Ignore pending updates from an entry that is no longer loaded.
+    if entry.state is ConfigEntryState.LOADED:
+        WebSocketView.set_options(entry.options)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
     server = hass.data[DOMAIN]
     if isinstance(server, Server):
         server.stop()
+    WebSocketView.set_options({})
     return True
 
 
@@ -206,7 +226,9 @@ async def ws_poster(hass: HomeAssistant, params: dict) -> web.Response:
         # support entity_id as poster
         image_entity = _get_image_from_entity_id(hass, poster)
         image = await image_entity.async_image()
-        _LOGGER.debug(f"webrtc image_entity: {image_entity} - {len(image)}")
+        _LOGGER.debug(
+            f"webrtc image_entity: {image_entity} - {len(image) if image else 0}"
+        )
         return web.Response(body=image, content_type="image/jpeg")
 
     # support poster from go2rtc stream name
@@ -216,7 +238,102 @@ async def ws_poster(hass: HomeAssistant, params: dict) -> web.Response:
 
     async with async_get_clientsession(hass).get(url) as r:
         body = await r.read()
-        return web.Response(body=body, content_type=r.content_type)
+        return web.Response(body=body, status=r.status, content_type=r.content_type)
+
+
+def check_request_permissions(
+    request: web.Request,
+    allow_unsafe_urls: bool = False,
+    allow_unsafe_server: bool = False,
+) -> None:
+    """Use HA authentication and authorize the requested source."""
+    user = request.get(KEY_HASS_USER)
+    if user is None or not user.is_active:
+        raise HTTPForbidden()
+
+    params = request.query
+
+    # Older HA versions canonicalize signed parameters into a dict.
+    # Reject duplicates to avoid ambiguous interpretation of signed values.
+    if len(params) != len(set(params)):
+        raise HTTPForbidden()
+
+    # Administrators can use arbitrary sources, custom servers and templates.
+    if user.is_admin:
+        return
+
+    # Non-admin users must use the go2rtc server configured by the
+    # integration administrator unless custom servers are explicitly allowed.
+    if "server" in params:
+        if not allow_unsafe_server:
+            raise HTTPForbidden()
+
+        # Custom servers may receive camera source URLs and credentials.
+        # Require unrestricted entity read access.
+        if not user.permissions.access_all_entities(POLICY_READ):
+            raise HTTPForbidden()
+
+    # Follow the same source selection rules as WebSocketView,
+    # ws_poster and ws_connect to authorize the actual requested source.
+    # Source priority: poster, entity, url.
+
+    if "poster" in params:
+        poster = params["poster"]
+
+        # A poster can reference an HA camera or image entity,
+        # a go2rtc source or a Jinja2 template.
+        # Only literal entity IDs are subject to entity-level permissions.
+        # Templates must follow the same restrictions as arbitrary sources.
+        if (
+            poster.startswith(("camera.", "image."))
+            and "{{" not in poster
+            and "{%" not in poster
+        ):
+            return check_entity_permissions(user, poster)
+
+        return check_source_permissions(user, poster, allow_unsafe_urls)
+
+    # Only camera entities are supported as video sources.
+    # A non-empty entity takes precedence over url, as in ws_connect.
+    if entity := params.get("entity"):
+        if not entity.startswith("camera."):
+            raise HTTPForbidden()
+
+        return check_entity_permissions(user, entity)
+
+    # Allow named go2rtc streams for users with unrestricted entity
+    # read access. Arbitrary sources and templates require explicit opt-in.
+    if url := params.get("url"):
+        return check_source_permissions(user, url, allow_unsafe_urls)
+
+    # No supported source was provided.
+    raise HTTPForbidden()
+
+
+def check_entity_permissions(user, entity: str) -> None:
+    """Authorize a literal, canonical HA entity ID."""
+    try:
+        if cv.entity_id(entity) != entity:
+            raise HTTPForbidden()
+    except vol.Invalid:
+        raise HTTPForbidden() from None
+
+    if not user.permissions.check_entity(entity, POLICY_READ):
+        raise HTTPForbidden()
+
+
+def check_source_permissions(user, name: str, allow_unsafe_urls: bool = False) -> None:
+    """Authorize a go2rtc source or a source template."""
+    if not name:
+        raise HTTPForbidden()
+
+    # Colons can introduce arbitrary sources and braces can introduce templates.
+    if not allow_unsafe_urls and (":" in name or "{" in name):
+        raise HTTPForbidden()
+
+    # Sources cannot be mapped reliably to HA entities. Require unrestricted read access.
+    if not user.permissions.access_all_entities(POLICY_READ):
+        raise HTTPForbidden()
 
 
 class WebSocketView(HomeAssistantView):
@@ -224,9 +341,17 @@ class WebSocketView(HomeAssistantView):
     name = "api:webrtc:ws"
     requires_auth = False
 
+    allow_unsafe_urls = False
+    allow_unsafe_server = False
+
+    @classmethod
+    def set_options(cls, options):
+        cls.allow_unsafe_urls = options.get(CONF_ALLOW_UNSAFE_URLS, False)
+        cls.allow_unsafe_server = options.get(CONF_ALLOW_UNSAFE_SERVER, False)
+
     async def get(self, request: web.Request):
         params = request.query
-        _LOGGER.debug(f"New client: {dict(params)}")
+        _LOGGER.debug("New client")
 
         if request.query.get("embed"):
             link_id = request.query.get("url")
@@ -245,17 +370,21 @@ class WebSocketView(HomeAssistantView):
 
             params = link
 
-        # fix for https://github.com/AlexxIT/WebRTC/pull/320
-        elif not utils.validate_signed_request(request):
-            # you shall not pass
-            raise HTTPUnauthorized()
+        else:
+            # Keep requires_auth=False for embed links and to avoid HA IP bans
+            # on expired signatures. HA middleware still authenticates requests.
+            check_request_permissions(
+                request, self.allow_unsafe_urls, self.allow_unsafe_server
+            )
 
         hass = request.app["hass"]
 
         if "poster" in params:
             return await ws_poster(hass, params)
 
-        ws_server = web.WebSocketResponse(autoclose=False, autoping=False)
+        ws_server = web.WebSocketResponse(
+            autoclose=False, autoping=False, heartbeat=30, compress=False
+        )
         ws_server.set_cookie(HLS_COOKIE, HLS_SESSION)
         await ws_server.prepare(request)
 
@@ -278,13 +407,18 @@ class WebSocketView(HomeAssistantView):
                 },
             ) as ws_client:
                 # Proxy requests
-                await asyncio.wait(
-                    [
-                        asyncio.create_task(utils.websocket_forward(ws_server, ws_client)),
-                        asyncio.create_task(utils.websocket_forward(ws_client, ws_server)),
-                    ],
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
+                tasks = [
+                    asyncio.create_task(utils.websocket_forward(ws_server, ws_client)),
+                    asyncio.create_task(utils.websocket_forward(ws_client, ws_server)),
+                ]
+                try:
+                    await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    # Ensure WebSocket proxy task cleanup
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
 
         except Exception as e:
             await ws_server.send_json({"type": "error", "value": str(e)})
@@ -299,7 +433,7 @@ class HLSView(HomeAssistantView):
 
     async def get(self, request: web.Request, filename: str):
         if request.cookies.get(HLS_COOKIE) != HLS_SESSION:
-            raise HTTPUnauthorized()
+            raise HTTPForbidden()
 
         if filename not in ("playlist.m3u8", "init.mp4", "segment.m4s", "segment.ts"):
             raise HTTPNotFound()
@@ -315,3 +449,46 @@ class HLSView(HomeAssistantView):
 
             body = await r.read()
             return web.Response(body=body, content_type=r.content_type)
+
+
+def build_frontend(path: Path) -> tuple[bytes, str]:
+    content = b"\n".join(
+        (path / name).read_bytes()
+        for name in ("digital-ptz.js", "video-rtc.js", "webrtc-camera.js")
+    )
+    version = sha256(content).hexdigest()[:8]
+    return content, version
+
+
+class EmbedView(HomeAssistantView):
+    url = "/webrtc/embed"
+    name = "webrtc:embed"
+    requires_auth = False
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    async def get(self, request: web.Request):
+        headers = {"Cache-Control": "no-store"}
+        link = LINKS.get(request.query.get("url"))
+        if link is None:
+            raise HTTPNotFound(text="Link not found or expired", headers=headers)
+        if link["ts"] and time.time() > link["ts"]:
+            raise HTTPGone(text="Link expired", headers=headers)
+        return web.FileResponse(self.path, headers=headers)
+
+    head = get
+
+
+class FrontendView(HomeAssistantView):
+    url = "/webrtc/webrtc-camera.js"
+    name = "webrtc:card"
+    requires_auth = False
+
+    def __init__(self, body: bytes):
+        self.body = body
+
+    async def get(self, request: web.Request):
+        return web.Response(body=self.body, content_type="application/javascript")
+
+    head = get

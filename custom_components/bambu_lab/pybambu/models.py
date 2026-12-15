@@ -8,6 +8,7 @@ import os
 import io
 import html
 import re
+import random
 import threading
 import shutil
 import time
@@ -23,6 +24,8 @@ from PIL import Image
 import asyncio
 
 from .air_purifier import AirPurifier
+from .bambu_cloud import CloudAuthError
+from .filament_colors import get_filament_color_name
 from .utils import (
     search,
     fan_percentage,
@@ -50,6 +53,7 @@ from .const import (
     LOGGER,
     Features,
     FansEnum,
+    HMS_STATUS_CODES,
     Home_Flag_Values,
     Stat_Flag_Values,
     Printers,
@@ -58,6 +62,8 @@ from .const import (
     PRINT_TYPE_OPTIONS,
     AIRDUCT_MODES,
     AMS_CONNECTED_NOZZLES,
+    AMS_PLACEHOLDER_SERIALS,
+    LIVEVIEW_CAMERAS,
     NOZZLE_SIDES,
     TempEnum,
     Print_Fun_Values,
@@ -68,6 +74,11 @@ from .const import (
     AMS_STATUS_MAIN_FILAMENT_CHANGE,
     AMS_STATUS_MAIN_ASSIST,
     AMS_FILAMENT_CHANGE_STEPS,
+    AMSTrayStateFlags,
+    RACK_AMS_MODULES,
+    RACK_AMS_SLOT_COUNT,
+    RACK_AMS_TYPES,
+    SWAPTEK_TOOL_COUNT,
 )
 from .commands import (
     GET_VERSION,
@@ -79,6 +90,7 @@ from .commands import (
     PROMPT_SOUND_DISABLE,
     AIRDUCT_SET_MODE_TEMPLATE,
     SPEED_PROFILE_TEMPLATE,
+    SWITCH_LIVEVIEW_CAMERA_TEMPLATE,
     BUZZER_SET_SILENT,
     BUZZER_SET_ALARM,
     BUZZER_SET_BEEPING,
@@ -99,6 +111,21 @@ from .media_sources import (
     storage_cache_segment,
 )
 
+# Seconds between get_version requests while the firmware version or the serial of an attached AMS
+# is unknown. The delay doubles after each request up to the maximum.
+VERSION_INFO_RETRY_MIN = 5
+VERSION_INFO_RETRY_MAX = 300
+# How many remote file names to log when no model candidate matches the running job.
+MODEL_CANDIDATES_LOGGED = 40
+
+# AMS HT units report ids from 128 up.
+AMS_HT_FIRST_ID = 128
+# Virtual slot ids of the external spools: 255 main, 254 deputy on dual nozzle printers.
+EXTERNAL_SPOOL_AMS_IDS = (255, 254)
+# Nozzle diameter to report when the printer has not sent one yet, in mm.
+DEFAULT_NOZZLE_DIAMETER = 0.4
+
+
 class Device:
     def __init__(self, client):
         self._client = client
@@ -118,6 +145,7 @@ class Device:
         self.home_flag = HomeFlag(client=client)
         self.extruder = Extruder(client=client)
         self.extruder_tool = ExtruderTool(client=client)
+        self.processing_2d = Processing2D(client=client)
         self.hotend_rack = HotendRack(client=client)
         self.track_switch = FilamentTrackSwitch(client=client)
         self.air_purifier = AirPurifier(client=client)
@@ -127,6 +155,12 @@ class Device:
         self.cover_image = CoverImage(client = client)
         self.pick_image = PickImage(client = client)
         self.print_fun = PrintFun(client = client)
+        # (previous slot, new slot) of the last active tray change, each an (ams index, tray index) pair.
+        self.last_active_tray_change = None
+        self._last_active_slot = None
+        self._missing_version_info: frozenset[str] = frozenset()
+        self._version_info_retry_delay = VERSION_INFO_RETRY_MIN
+        self._next_version_info_request_at = 0.0
 
     def print_update(self, data) -> bool:
         had_full_printer_data = self.has_full_printer_data
@@ -151,17 +185,17 @@ class Device:
         send_event = send_event | self.home_flag.print_update(data = data)
         send_event = send_event | self.print_fun.print_update(data = data)
         send_event = send_event | self.extruder_tool.print_update(data = data)
+        send_event = send_event | self.processing_2d.print_update(data = data)
         send_event = send_event | self.hotend_rack.print_update(data = data)
         send_event = send_event | self.track_switch.print_update(data = data)
         send_event = send_event | self.air_purifier.print_update(data = data)
 
         if data.get("command") == "push_status":
             if data.get("msg", 0) == 0:
-                send_ready_event = self.get_version_data is not None and self.push_all_data is None
                 if self.push_all_data is None:
                     LOGGER.debug("Reached first push of all data.")
                 self.push_all_data = data
-                if send_ready_event:
+                if not had_full_printer_data and self.has_full_printer_data:
                     self._client.callback("event_printer_ready")
 
         if (self.has_full_printer_data and self.air_purifier.connected is True and
@@ -171,15 +205,75 @@ class Device:
         if had_full_printer_data and self.air_purifier.identity and self.air_purifier.identity != previous_purifier_identity:
             self._client.callback("event_printer_ready")
 
+        self._request_missing_version_info()
+
         # Only notify Home Assistant when something actually changed. The printer pushes
         # status roughly once a second; without this gate every push forces all entities
         # to recompute and rewrite their state.
         if send_event:
             self._client.callback("event_printer_data_update")
 
+        self._check_active_tray_change(had_full_printer_data)
+
+    def _check_active_tray_change(self, had_full_printer_data: bool) -> None:
+        """Fire event_active_tray_changed when the slot feeding the active nozzle changes.
+
+        Called after the data update so the Active tray sensor already shows the new tray. The
+        first full status only tells us the tray already in use, so it isn't a change.
+        """
+        if self.extruder.active_nozzle_index not in (0, 1):
+            # 15 while switching nozzles (#1815): no nozzle is active, so there is no slot yet.
+            return
+        active_slot = self.ams.active_slot
+        previous_slot = self._last_active_slot
+        self._last_active_slot = active_slot
+        if (
+            had_full_printer_data
+            and previous_slot is not None
+            and active_slot != previous_slot
+        ):
+            self.last_active_tray_change = (previous_slot, active_slot)
+            self._client.callback("event_active_tray_changed")
+
+    def _request_missing_version_info(self) -> None:
+        """Ask for version info again while the firmware version or the serial of an AMS is unknown.
+
+        The printer only sends version info when asked, and the request made on connect can be
+        answered before the printer has finished starting up (#2033) or before an AMS has been
+        identified or attached (#1831). Entities are only set up once the firmware version is known,
+        and an AMS without a serial gets none, so they would stay missing until something else
+        requests it.
+        """
+        missing = {f"AMS {index}" for index, ams in self.ams.data.items() if not ams.serial}
+        if not self.has_firmware_version:
+            missing.add("firmware")
+        now = time.monotonic()
+        if missing != self._missing_version_info:
+            self._missing_version_info = frozenset(missing)
+            self._version_info_retry_delay = VERSION_INFO_RETRY_MIN
+            # Until the first reply, the request made on connect is still outstanding.
+            is_first_reply_pending = self.get_version_data is None
+            self._next_version_info_request_at = now + (VERSION_INFO_RETRY_MIN if is_first_reply_pending else 0)
+        if not missing or now < self._next_version_info_request_at:
+            return
+
+        LOGGER.debug(f"Requesting missing version info: {sorted(missing)}")
+        self._next_version_info_request_at = now + self._version_info_retry_delay
+        next_delay = min(self._version_info_retry_delay * 2, VERSION_INFO_RETRY_MAX)
+        if not self.has_firmware_version and self._version_info_retry_delay < next_delay == VERSION_INFO_RETRY_MAX:
+            LOGGER.warning("The printer has not reported its firmware version, so its entities can't be set up yet.")
+        self._version_info_retry_delay = next_delay
+        self._client.publish(GET_VERSION)
+
+    @property
+    def has_firmware_version(self) -> bool:
+        return self.info.sw_ver != "unknown"
+
     @property
     def has_full_printer_data(self):
-        return (self.push_all_data != None) and (self.get_version_data != None)
+        # A printer that is still starting up can send version info without its firmware version.
+        # Feature checks need that version, so such a reply doesn't count.
+        return (self.push_all_data != None) and (self.get_version_data != None) and self.has_firmware_version
 
     @property
     def ams_identities_resolved(self) -> bool:
@@ -202,11 +296,11 @@ class Device:
         purifier_info_changed = self.air_purifier.info_update(data = data)
 
         if data.get("command") == "get_version":
-            send_ready_event = self.get_version_data is None and self.push_all_data is not None
             if self.get_version_data is None:
                 LOGGER.debug("Reached first push of version data.")
             self.get_version_data = data
-            if (not had_full_printer_data and self.has_full_printer_data and
+            send_ready_event = not had_full_printer_data and self.has_full_printer_data
+            if (send_ready_event and
                 self.air_purifier.connected is True and not self.air_purifier.ready):
                 # The initial version response may precede accessory identification.
                 self._client.publish(GET_VERSION)
@@ -231,6 +325,8 @@ class Device:
         a2_printers = {Printers.A2L}
         h2_printers = {Printers.H2C, Printers.H2D, Printers.H2DPRO, Printers.H2S}
         h3_printers = {Printers.H3C}
+        p3_printers = {Printers.P3C}
+        swaptek_printers = h3_printers | p3_printers
         p1_printers = {Printers.P1P, Printers.P1S}
         p2_printers = {Printers.P2S}
         x1_printer  = {Printers.X1, Printers.X1C}
@@ -238,16 +334,18 @@ class Device:
         x2_printers = {Printers.X2D}
         dual_nozzle_printers = {Printers.H2C, Printers.H2D, Printers.H2DPRO, Printers.X2D}
         model = self.info.device_type
-        if model == Printers.H3C:
-            # Explicit support for reported telemetry. The H3C has one extruder,
+        if model in swaptek_printers:
+            # Explicit support for reported telemetry. The H3C and P3C have one extruder,
             # so never enable the H2C's left/right nozzle entities.
             if feature == Features.HOTEND_RACK:
                 return bool(self.hotend_rack.hotends)
             if feature in (Features.AMS_READ_RFID_COMMAND, Features.AMS_SWITCH_COMMAND):
                 return False
+            if feature == Features.ACTIVE_CHAMBER_HEATER:
+                # The P3C only reports its chamber temperature.
+                return model in h3_printers
             if feature in (Features.SECONDARY_AUX_FAN, Features.AIRDUCT_MODE,
-                           Features.ACTIVE_CHAMBER_HEATER, Features.CHAMBER_TEMPERATURE,
-                           Features.CAMERA_RTSP):
+                           Features.CHAMBER_TEMPERATURE, Features.CAMERA_RTSP):
                 return True
 
         # First check known early feature check scenarios. These are features that can be checked as part of
@@ -295,7 +393,7 @@ class Device:
             # Only the P1 firmware did this as far as I know. Not the A1.
             return False
         elif feature == Features.DOOR_SENSOR:
-            if model in (h2_printers | h3_printers | p2_printers | x2_printers):
+            if model in (h2_printers | swaptek_printers | p2_printers | x2_printers):
                 return True
             if model in x1e_printer:
                 return self.supports_sw_version("01.01.02.00")
@@ -323,7 +421,7 @@ class Device:
                 return self.supports_sw_version("01.06.10.33")
             return True
         elif feature == Features.PROMPT_SOUND:
-            if model in (a1_printers | a2_printers | h2_printers | h3_printers | p2_printers | x2_printers):
+            if model in (a1_printers | a2_printers | h2_printers | swaptek_printers | p2_printers | x2_printers):
                 return not self.print_fun.mqtt_signature_required
             return False
         elif feature == Features.AMS_SWITCH_COMMAND:
@@ -357,6 +455,8 @@ class Device:
             if model in x1_printer:
                 return self.supports_sw_version("01.08.50.18")
             return True
+        elif feature == Features.AMS_REMOTE_DRYING:
+            return self.print_fun.remote_drying_supported
         elif feature == Features.AMS_DRYING_SETTINGS:
             if model in p2_printers:
                 return self.supports_sw_version("01.01.50.40")
@@ -364,7 +464,7 @@ class Device:
                 return self.supports_sw_version("01.01.50.00")
             if model in h2_printers:
                 return True # Don't know what version it was added to H2S and H2D and H2D Pro
-            if model in h3_printers:
+            if model in swaptek_printers:
                 return True
             return False
         elif feature == Features.CHAMBER_LIGHT_2:
@@ -521,6 +621,8 @@ class Camera:
     resolution: str
     rtsp_url: str
     timelapse: str
+    current_liveview: int | None
+    support_liveview_cams: list
     _fired_camera_disabled_event: bool
 
     def __init__(self, client):
@@ -529,6 +631,8 @@ class Camera:
         self.resolution = ''
         self.rtsp_url = None
         self.timelapse = ''
+        self.current_liveview = None
+        self.support_liveview_cams = []
         self._fired_camera_disabled_event = False
 
     def print_update(self, data) -> bool:
@@ -548,13 +652,65 @@ class Camera:
         self.recording = (data.get("ipcam") or {}).get("ipcam_record", self.recording)
         self.resolution = (data.get("ipcam") or {}).get("resolution", self.resolution)
         self.rtsp_url = (data.get("ipcam") or {}).get("rtsp_url", self.rtsp_url)
-        if self._client._enable_camera:
-            if self.rtsp_url == "disable":
-                if not self._fired_camera_disabled_event:
-                    self._fired_camera_disabled_event = True
-                    self._client.callback("event_printer_live_view_disabled")
-        
+        self._update_liveview_cameras(data.get("ipcam") or {})
+        if self.rtsp_url == "disable":
+            if self._client._enable_camera and not self._fired_camera_disabled_event:
+                self._fired_camera_disabled_event = True
+                self._client.callback("event_printer_live_view_disabled")
+        elif self.rtsp_url and self._fired_camera_disabled_event:
+            # The user turned LAN Only Liveview back on. Let the integration clear the
+            # repair issue and restart the camera without needing a reload.
+            self._fired_camera_disabled_event = False
+            self._client.callback("event_printer_live_view_enabled")
+
         return (old_data != f"{self.__dict__}")
+
+    def _update_liveview_cameras(self, ipcam: dict):
+        # "ipcam": {
+        #   "current_liveview": 4,
+        #   "support_liveview_cams": [4, 5],
+        #   ...
+        # }
+        current = ipcam.get("current_liveview", self.current_liveview)
+        if current is None or (isinstance(current, int) and not isinstance(current, bool)):
+            self.current_liveview = current
+        cams = ipcam.get("support_liveview_cams")
+        if isinstance(cams, list):
+            self.support_liveview_cams = [
+                cam for cam in cams if isinstance(cam, int) and not isinstance(cam, bool)
+            ]
+
+    @property
+    def liveview_camera(self) -> str | None:
+        """The camera feeding the live view ("main" or "birdseye"), or None if not reported."""
+        return LIVEVIEW_CAMERAS.get(self.current_liveview)
+
+    @property
+    def liveview_camera_options(self) -> list[str]:
+        """The known cameras the printer says it can show in the live view, in id order."""
+        return [LIVEVIEW_CAMERAS[cam] for cam in sorted(set(self.support_liveview_cams)) if cam in LIVEVIEW_CAMERAS]
+
+    @property
+    def supports_liveview_switch(self) -> bool:
+        """True when the printer has more than one known camera to show."""
+        return len(self.liveview_camera_options) > 1
+
+    def set_liveview_camera(self, option: str):
+        """Switch the live view to the named camera, if the printer has it."""
+        camera_id = next((k for k, v in LIVEVIEW_CAMERAS.items() if v == option), None)
+        if camera_id is None or camera_id not in self.support_liveview_cams:
+            LOGGER.error(f"Live view camera '{option}' isn't available on this printer")
+            return
+        command = {"camera": {**SWITCH_LIVEVIEW_CAMERA_TEMPLATE["camera"], "camera_id": camera_id}}
+        self._client.publish(command)
+
+# While nothing is heating, the printer reports ambient temperatures that flip
+# by ±1°C every few seconds. Forwarding every flip floods the Home Assistant
+# recorder (#2228), so when idle we only report a change of at least
+# IDLE_TEMP_DEADBAND, or any change once IDLE_TEMP_REFRESH has passed since the
+# sensor was last reported. While heating, every change is reported.
+IDLE_TEMP_DEADBAND = 2
+IDLE_TEMP_REFRESH = timedelta(minutes=10)
 
 @dataclass
 class Temperature:
@@ -573,6 +729,7 @@ class Temperature:
         self.target_chamber_temp = 0
         self.nozzle_temps = { 0: 0, 1: 0, 15: 0}
         self.target_nozzle_temps = { 0:0, 1: 0, 15: 0}
+        self._temp_reported_at = {}
 
     @property
     def active_nozzle_temperature(self):
@@ -600,8 +757,38 @@ class Temperature:
     def right_nozzle_target_temperature(self):
         return self.target_nozzle_temps[0]
 
+    def _is_heating(self) -> bool:
+        return (self.target_bed_temp > 0
+                or self.target_chamber_temp > 0
+                or any(target > 0 for target in self.target_nozzle_temps.values()))
+
+    def _debounce(self, key: str, previous: int, current: int, heating: bool, now: datetime) -> int:
+        """Return the value to report for one sensor, suppressing idle ±1°C noise."""
+        if current == previous:
+            return current
+        last_reported = self._temp_reported_at.get(key)
+        if (heating
+                or last_reported is None
+                or abs(current - previous) >= IDLE_TEMP_DEADBAND
+                or now - last_reported >= IDLE_TEMP_REFRESH):
+            self._temp_reported_at[key] = now
+            return current
+        return previous
+
+    def _apply_idle_deadband(self, previous_bed: int, previous_chamber: int, previous_nozzles: dict) -> None:
+        heating = self._is_heating()
+        now = datetime.now()
+        self.bed_temp = self._debounce("bed", previous_bed, self.bed_temp, heating, now)
+        self.chamber_temp = self._debounce("chamber", previous_chamber, self.chamber_temp, heating, now)
+        for index, previous in previous_nozzles.items():
+            self.nozzle_temps[index] = self._debounce(
+                f"nozzle_{index}", previous, self.nozzle_temps[index], heating, now)
+
     def print_update(self, data) -> bool:
         old_data = f"{self.__dict__}"
+        previous_bed = self.bed_temp
+        previous_chamber = self.chamber_temp
+        previous_nozzles = dict(self.nozzle_temps)
 
         # New firmware puts bed temperature in two different places. Low word is current value. High word is the target.
         # "device": {
@@ -669,6 +856,8 @@ class Temperature:
             # stomps the right nozzle's real (idle) temperature with the left nozzle's.
             self.nozzle_temps[0] = round(data.get("nozzle_temper", self.nozzle_temps[0]))
             self.target_nozzle_temps[0] = round(data.get("nozzle_target_temper", self.target_nozzle_temps[0]))
+
+        self._apply_idle_deadband(previous_bed, previous_chamber, previous_nozzles)
 
         return (old_data != f"{self.__dict__}")
 
@@ -793,6 +982,8 @@ class Fans:
                 "command": "set_fan", "sequence_id": "0", "fan_index": 15, "speed": percentage,
             }}))
         percentage = round(percentage / 10) * 10
+        if fan == FansEnum.SECONDARY_AUXILIARY and percentage > 0 and self.secondary_aux_fan_locked_off:
+            return False
         command = fan_percentage_to_gcode(fan, percentage)
 
         # Do not report a local override when the broker rejected the publish.
@@ -820,6 +1011,12 @@ class Fans:
         mode = self._airduct_modes.get(self._airduct_mode, {})
         return 240 in (mode.get("ctrl") or []) and 240 not in (mode.get("off") or [])
 
+    @property
+    def secondary_aux_fan_locked_off(self) -> bool:
+        """True when the current airduct mode keeps the fan off, e.g. heating mode on the P2S."""
+        mode = self._airduct_modes.get(self._airduct_mode, {})
+        return 160 in (mode.get("off") or [])
+
     def get_fan_speed(self, fan: FansEnum) -> int | None:
         if fan == FansEnum.PART_COOLING:
             if self._cooling_fan_speed_override_time is not None:
@@ -844,6 +1041,10 @@ class Fans:
             return self._secondary_aux_fan_speed_percentage
         elif fan == FansEnum.H3C_CHAMBER:
             return self._h3c_chamber_fan_speed_percentage
+
+class FirmwareUpdateError(Exception):
+    """Raised when a firmware update can't be started."""
+
 
 @dataclass
 class Upgrade:
@@ -882,18 +1083,26 @@ class Upgrade:
         return f"https://bambulab.com/en/support/firmware-download/{self.printer_name}"
     
     def install(self):
-        """Install the update"""
+        """Install the update. Raises FirmwareUpdateError if it can't be started."""
         if self.printer_name is None:
-            LOGGER.error("Printer name not found for firmware update.")
-            return
+            # printer_name is resolved by release_url(), which may not have run yet.
+            self.release_url()
+        if self.printer_name is None:
+            raise FirmwareUpdateError(
+                f"No firmware download page is known for printer model {self._client._device.info.device_type}")
 
         url = get_upgrade_url(self.printer_name)
-        if url is not None:
-            template = upgrade_template(url)
-            if template is not None:
-                LOGGER.debug(template)
-                self._client.publish(template)
-                self._client.callback("event_printer_data_update")
+        if url is None:
+            raise FirmwareUpdateError(
+                "Could not retrieve the firmware download URL from bambulab.com")
+
+        template = upgrade_template(url)
+        if template is None:
+            raise FirmwareUpdateError(f"Could not parse the firmware download URL: {url}")
+
+        LOGGER.debug(template)
+        self._client.publish(template)
+        self._client.callback("event_printer_data_update")
                 
     def print_update(self, data) -> bool:
         """Update the upgrade state"""
@@ -1000,7 +1209,8 @@ class Upgrade:
                     self.new_version = state.get("ota_new_version_number")
                     if self.upgrade_progress == 100 and state.get("message") == "RK1126 start write flash success":
                         self.upgrade_progress = 0
-                else:
+                elif "new_version_state" in state:
+                    # Incremental progress reports need not repeat version metadata.
                     LOGGER.error(f"Unable to interpret {state}")
             
         return (old_data != f"{self.__dict__}")
@@ -1023,6 +1233,22 @@ AMS_HT_SLOT_BASE = AMS_SLOT_COUNT
 AMS_HT_SLOT_END = AMS_HT_SLOT_BASE + AMS_HT_COUNT
 AMS_HT_UNIT_BASE = 128
 AMS_HT_UNIT_END = AMS_HT_UNIT_BASE + AMS_HT_COUNT
+# The AMS built into a Swaptek printer has a flat slot range of its own, chosen by its model and
+# not its unit id (Bambu Studio's DevAms::GetTrayId). Observed on a P3C: AMS 3P unit 33 tray 3
+# is print.mapping 0x2103 and amsMapping / amsDetailMapping 'ams' 40.
+RACK_AMS_SLOT_BASE = {
+    "AMS 3H": 28,
+    "AMS 3P": 37,
+}
+
+
+def rack_ams_slot(index: int) -> tuple[str, int] | None:
+    """The rack AMS model and tray for a flat slot index, or None if it isn't a rack AMS slot."""
+    for model, base in RACK_AMS_SLOT_BASE.items():
+        if base <= index < base + RACK_AMS_SLOT_COUNT[model]:
+            return model, index - base
+    return None
+
 
 # Characters that cannot appear in a file name on the printer's storage. The printer stores
 # each one in a model name as its hex code with the '%' dropped: a project called
@@ -1114,6 +1340,11 @@ def ams_slot_name(index: int) -> str | None:
     if AMS_HT_UNIT_BASE <= index < AMS_HT_UNIT_END:
         return f"AMS HT {index - AMS_HT_UNIT_BASE + 1}"
 
+    rack = rack_ams_slot(index)
+    if rack is not None:
+        model, tray = rack
+        return f"{model} Tray {tray + 1}"
+
     return None
 
 
@@ -1126,12 +1357,20 @@ def normalize_ams_slot(index: int) -> int:
     return index
 
 
-def ams_slot_location(index: int) -> dict | None:
-    """AMS unit id and tray for a flat slot index, or None if the index isn't a real slot."""
+def ams_slot_location(
+    index: int, rack_units: dict[str, int] | None = None
+) -> dict | None:
+    """AMS unit id and tray for a flat slot index, or None if the index isn't a real slot.
+
+    rack_units maps a rack AMS model to its unit id on this printer.
+    """
     if 0 <= index < AMS_SLOT_COUNT:
         return {"ams": index // AMS_TRAYS_PER_UNIT, "tray": index % AMS_TRAYS_PER_UNIT}
     if AMS_HT_SLOT_BASE <= index < AMS_HT_SLOT_END:
         return {"ams": AMS_HT_UNIT_BASE + index - AMS_HT_SLOT_BASE, "tray": 0}
+    rack = rack_ams_slot(index)
+    if rack is not None and rack[0] in (rack_units or {}):
+        return {"ams": rack_units[rack[0]], "tray": rack[1]}
     return None
 
 
@@ -1141,6 +1380,49 @@ def tray_mapping_location(value: int) -> dict | None:
     if value == 0xFFFF:
         return None
     return {"ams": value >> 8, "tray": value & 0xFF}
+
+
+def tray_mapping_slot_index(
+    value: int, rack_models: dict[int, str] | None = None
+) -> int | None:
+    """Flat AMS slot index for a print.mapping entry, or None for external spools and unused filaments.
+
+    rack_models maps the unit id of a rack AMS on this printer to its model.
+    """
+    unit, tray = value >> 8, value & 0xFF
+    if 0 <= unit < AMS_UNIT_COUNT and 0 <= tray < AMS_TRAYS_PER_UNIT:
+        return unit * AMS_TRAYS_PER_UNIT + tray
+    if AMS_HT_UNIT_BASE <= unit < AMS_HT_UNIT_END and tray == 0:
+        return AMS_HT_SLOT_BASE + unit - AMS_HT_UNIT_BASE
+    model = (rack_models or {}).get(unit)
+    if model in RACK_AMS_SLOT_BASE and 0 <= tray < RACK_AMS_SLOT_COUNT[model]:
+        return RACK_AMS_SLOT_BASE[model] + tray
+    return None
+
+
+# File in the integration's cache that remembers the last ams_mapping seen at a print start, so it
+# can be restored if Home Assistant restarts mid-print. Older firmware only sends it at that moment.
+ACTIVE_PRINT_RECORD = "active_print_job.json"
+# The fields that must match for a saved ams_mapping to belong to the print that is running.
+ACTIVE_PRINT_IDENTITY = ("subtask_name", "task_id", "plate_idx", "gcode_start_time")
+# An ams_mapping that arrives while idle belongs to a print about to start. If none has started
+# after this many seconds, the print was rejected or canceled and the mapping is dropped.
+AMS_MAPPING_MAX_AGE = 600
+
+
+# Cloud task statuses of a job that has ended, successfully or not.
+CLOUD_TASK_ENDED_STATUSES = (2, 3)
+# Seconds to wait before each new attempt to get a running cloud print's own task. When the print
+# starts, the cloud can still list the previous job as the newest or have no weight for this one.
+CLOUD_TASK_RETRY_DELAYS = (15, 30, 60, 120, 300, 600)
+
+
+# Files kept in the local print history and timelapse caches. A sidecar shares its primary
+# file's base name and is removed along with it.
+PRINT_CACHE_EXTENSIONS = ['.3mf']
+PRINT_CACHE_SIDECAR_EXTENSIONS = [".jpg", ".jpeg", ".png", ".slice_info.config"]
+TIMELAPSE_CACHE_EXTENSIONS = ['.mp4', '.avi', '.mov']
+TIMELAPSE_CACHE_SIDECAR_EXTENSIONS = ['.jpg', '.jpeg', '.png']
 
 
 @dataclass
@@ -1155,9 +1437,12 @@ class PrintJob:
     _subtask_name: str
     model_id: str
     task_id: str
+    subtask_id: str
     plate_idx: int
     start_time: datetime
     end_time: datetime
+    finish_time: datetime
+    last_timelapse_path: str | None
     remaining_time: int
     current_layer: int
     total_layers: int
@@ -1166,8 +1451,8 @@ class PrintJob:
     print_length: int
     print_bed_type: str
     _print_type: str
-    _ams_print_weights: float
-    _ams_print_lengths: float
+    _ams_print_weights: dict[int, float]
+    _ams_print_lengths: dict[int, float]
     _skipped_objects: list
     _printable_objects: dict
     _gcode_file_prepare_percent: int
@@ -1185,9 +1470,13 @@ class PrintJob:
         self._subtask_name = ""
         self.model_id = ""
         self.task_id = ""
+        self.subtask_id = ""
         self.plate_idx = 0
         self.start_time = None
         self.end_time = None
+        self.finish_time = None
+        # Local path of the most recently downloaded timelapse video, if any.
+        self.last_timelapse_path = None
         self.remaining_time = 0
         self.current_layer = 0
         self.total_layers = 0
@@ -1195,8 +1484,8 @@ class PrintJob:
         self.print_weight = 0
         self.ams_mapping = []
         self._tray_mapping = None
-        self._ams_print_weights = [0.0] * AMS_HT_UNIT_END # TODO: Convert to a dict in the future?
-        self._ams_print_lengths = [0.0] * AMS_HT_UNIT_END # TODO: Convert to a dict in the future?
+        self._ams_print_weights = {}
+        self._ams_print_lengths = {}
         self.print_length = 0
         self.print_bed_type = "unknown"
         self.file_type_icon = "mdi:file"
@@ -1209,10 +1498,67 @@ class PrintJob:
         self._ftpThread = None
         self._ftp_download_percentage = 100
         self._next_model_retry_at = 0.0
+        # A print started from the printer's screen can start without a task name, and the
+        # printer may never send it again unprompted. See _request_missing_task_name.
+        self._task_name_requests = 0
+        self._next_task_name_request_at = None
+        # Set once every media source has failed to list files, so the warning isn't repeated each print.
+        self._media_unreachable_warned = False
+        # Set once the hint to sign in to Bambu Cloud has been logged, so it isn't repeated each print.
+        self._cloud_task_hint_logged = False
+        self._task_data = None
+        self._cloud_task_retries = 0
+        # None until the cloud has been asked about the print that is running.
+        self._next_cloud_task_retry_at = None
+        # The print figures were read from the printer, so a cloud retry must not replace them.
+        self._model_metadata_loaded = False
+        self._gcode_start_time = ""
+        # An ams_mapping arrived that hasn't been written to the restart record yet.
+        self._ams_mapping_unsaved = False
+        self._ams_mapping_received_at = 0.0
+        # Startup restore is retried once the print's name arrives.
+        self._restore_pending = False
+        self._active_print_record_deleted = False
+        # The restart record written for the print that is running, None once the printer is idle.
+        self._active_print_record = None
+
+    @property
+    def elapsed_time(self) -> int | None:
+        """Whole minutes the current or most recent print has been running.
+
+        Counts up while printing and is frozen once the print finishes, fails or is
+        canceled, matching the "print elapsed time" shown on the printer screen.
+        """
+        if self.start_time is None:
+            return None
+        end = self.finish_time
+        if end is None:
+            if self.gcode_state in ("IDLE", "FAILED", "FINISH"):
+                # e.g. after a restart: only the cloud task's end time is available.
+                end = self.end_time
+            else:
+                end = get_end_time(0)
+        if end is None:
+            return None
+        return max(0, int((end - self.start_time).total_seconds() // 60))
+      
+    @property
+    def last_timelapse_name(self) -> str | None:
+        """File name of the most recently downloaded timelapse video."""
+        if not self.last_timelapse_path:
+            return None
+        return os.path.basename(self.last_timelapse_path)
 
     @property
     def model_download_percentage(self) -> int:
         return self._ftp_download_percentage
+
+    def _end_failed_model_download(self) -> None:
+        # A download that fails part way must not leave the percentage below 100: the cards
+        # treat anything under 100 as a download in progress and show it over the cover image.
+        if self._ftp_download_percentage != 100:
+            self._ftp_download_percentage = 100
+            self._client.callback("event_printer_data_update")
 
     @property
     def get_printable_objects(self) -> json:
@@ -1229,8 +1575,37 @@ class PrintJob:
         # ams_mapping, once at the start of a print.
         if self._tray_mapping is not None:
             return [tray_mapping_location(value) for value in self._tray_mapping]
-        return [ams_slot_location(index) for index in self.ams_mapping or []]
-    
+        rack_units = {model: unit for unit, model in self._rack_ams_models().items()}
+        return [
+            ams_slot_location(index, rack_units) for index in self.ams_mapping or []
+        ]
+
+    def _rack_ams_models(self) -> dict[int, str]:
+        """Unit id to model for the AMS built into this printer, if it has one."""
+        models = {}
+        # A copy: this runs on the model download thread while MQTT can add a unit.
+        for unit, ams in list(self._client._device.ams.data.items()):
+            # The model reported in the unit's status comes before its version module.
+            for model in (ams.model, ams.reported_model):
+                if model in RACK_AMS_SLOT_BASE:
+                    models[unit] = model
+                    break
+        return models
+
+    def _filament_slot_indexes(self) -> list:
+        """Flat AMS slot index per slicer filament, None where the filament isn't on an AMS slot.
+
+        ams_mapping is only sent when a print starts. Newer firmware also reports print.mapping in
+        every full status, so it still gives the trays when the integration restarted mid-print.
+        """
+        if self.ams_mapping:
+            return list(self.ams_mapping)
+        rack_models = self._rack_ams_models()
+        return [
+            tray_mapping_slot_index(value, rack_models)
+            for value in self._tray_mapping or []
+        ]
+
     @property
     def get_print_weights(self) -> dict:
         values = {}
@@ -1239,7 +1614,7 @@ class PrintJob:
         elif self._client._device.external_spool[1].active:
             values["External Spool 2"] = self.print_weight
         else:
-            for index, weight in enumerate(self._ams_print_weights):
+            for index, weight in sorted(self._ams_print_weights.items()):
                 name = ams_slot_name(index)
                 if weight != 0 and name is not None:
                     values[name] = weight
@@ -1253,7 +1628,7 @@ class PrintJob:
         elif self._client._device.external_spool[1].active:
             values["External Spool 2"] = self.print_length
         else:
-            for index, length in enumerate(self._ams_print_lengths):
+            for index, length in sorted(self._ams_print_lengths.items()):
                 name = ams_slot_name(index)
                 if length != 0 and name is not None:
                     values[name] = length
@@ -1314,6 +1689,7 @@ class PrintJob:
 
         self.model_id = data.get("model_id", self.model_id)
         self.task_id = data.get("task_id", self.task_id)
+        self.subtask_id = data.get("subtask_id", self.subtask_id)
         self.plate_idx = data.get("plate_idx", self.plate_idx)
 
         # Printer-initiated prints and reprints can reach RUNNING before the
@@ -1331,16 +1707,25 @@ class PrintJob:
             self._clear_model_data()
             self._update_task_data()
         self.file_type_icon = "mdi:file" if self._print_type != "cloud" else "mdi:cloud-outline"
+        previous_layer = self.current_layer
         self.current_layer = data.get("layer_num", self.current_layer)
         self.total_layers = data.get("total_layer_num", self.total_layers)
         if "ams_mapping" in data:
             self.ams_mapping = [normalize_ams_slot(index) for index in data["ams_mapping"]]
+            self._ams_mapping_unsaved = len(self.ams_mapping) > 0
+            self._ams_mapping_received_at = time.monotonic()
         self._tray_mapping = data.get("mapping", self._tray_mapping)
         self._skipped_objects = data.get("s_obj", self._skipped_objects)
+        self._gcode_start_time = str(data.get("gcode_start_time", self._gcode_start_time))
 
-        # Initialize task data at startup.
+        # Initialize task data at startup. An idle printer that still reports its last job's
+        # name shows that job, like Bambu Studio. An idle printer that reports no name has no
+        # job to show: the lookup would only guess the newest 3mf on the printer, which can be
+        # a print from long ago (issue #2445).
         if previous_gcode_state == "unknown" and self.gcode_state != "unknown":
-            self._update_task_data()
+            self._restore_active_print_record()
+            if self.gcode_state != "IDLE" or self._subtask_name != "":
+                self._update_task_data()
             self._download_timelapse()
 
         # Generate the end_time from the remaining_time mqtt payload value if present.
@@ -1373,11 +1758,22 @@ class PrintJob:
             self.start_time = get_end_time(0)
             # Make sure we don't keep using a stale end time.
             self.end_time = None
+            self.finish_time = None
             LOGGER.debug(f"GENERATED START TIME: {self.start_time}")
 
-            if not self._client.ftp_enabled:
+            self._task_name_requests = 0
+            self._next_task_name_request_at = (
+                time.monotonic() + self.TASK_NAME_REQUEST_DELAY
+            )
+
+            if not self._client.model_download_enabled:
                 # We can update task data from the cloud immediately. But ftp has to wait.
                 self._update_task_data()
+
+        # Handle layer change. The reset to 0 between prints isn't a layer, and the first data after
+        # connecting mid-print only tells us the layer already in progress.
+        if previous_gcode_state != "unknown" and self.current_layer > 0 and self.current_layer != previous_layer:
+            self._client.callback("event_print_layer_changed")
 
         old_gcode_file_prepare_percent = self._gcode_file_prepare_percent
         self._gcode_file_prepare_percent = int(data.get("gcode_file_prepare_percent", str(self._gcode_file_prepare_percent)))
@@ -1413,6 +1809,16 @@ class PrintJob:
                 LOGGER.debug("RETRYING MISSING ACTIVE PRINT MEDIA")
                 self._update_task_data()
 
+        if self._cloud_task_retry_due():
+            self._retry_cloud_task()
+
+        self._request_missing_task_name()
+
+        print_ended = currently_idle and not previously_idle and previous_gcode_state != "unknown"
+        if print_ended:
+            # Record before firing the finished/failed events so automations see the final elapsed time.
+            self.finish_time = get_end_time(0)
+
         # When a print is canceled by the user, this is the payload that's sent. A couple of seconds later
         # print_error will be reset to zero.
         # {
@@ -1444,18 +1850,176 @@ class PrintJob:
                 timelapseDownloaded = True
             self._client.callback("event_print_finished")
 
-        if currently_idle and not previously_idle and previous_gcode_state != "unknown":
+        if print_ended:
             if self.start_time != None:
                 # self.end_time isn't updated if we hit an AMS retract at print end but the printer does count that entire
                 # paused time as usage hours. So we need to use the current time instead of the last recorded end time in
                 # our calculation here.
-                duration = get_end_time(0) - self.start_time
+                duration = self.finish_time - self.start_time
                 # Round usage hours to 2 decimal places (about 1/2 a minute accuracy)
-                new_hours = round((duration.seconds / 60 / 60) * 100) / 100
+                new_hours = round((duration.total_seconds() / 60 / 60) * 100) / 100
                 LOGGER.debug(f"NEW USAGE HOURS: {new_hours}")
                 self._client._device.info.usage_hours += new_hours
 
+        self._update_active_print_record()
+
         return (old_data != f"{self.__dict__}")
+
+    # Pushall is heavy on the P1 series, so ask sparingly: once shortly after the print starts,
+    # then at most twice more, five minutes apart.
+    TASK_NAME_REQUEST_DELAY = 30
+    TASK_NAME_REQUEST_INTERVAL = 300
+    TASK_NAME_REQUEST_LIMIT = 3
+
+    def _request_missing_task_name(self) -> None:
+        """Ask the printer for its full status while a print it started has no task name.
+
+        A reprint started from the printer's screen reports an empty subtask_name when it
+        starts. Some printers send the name a couple of minutes later; an X1C was seen to
+        send it only in reply to a pushall, three hours into the print. Until the name
+        arrives the model data comes from a guess and can belong to an older print. Once it
+        arrives, print_update reloads the model data for the named print.
+        """
+        if (
+            self._subtask_name != ""
+            or not self._is_printing()
+            or self._next_task_name_request_at is None
+            or self._task_name_requests >= self.TASK_NAME_REQUEST_LIMIT
+        ):
+            return
+        now = time.monotonic()
+        if now < self._next_task_name_request_at:
+            return
+        self._task_name_requests += 1
+        self._next_task_name_request_at = now + self.TASK_NAME_REQUEST_INTERVAL
+        LOGGER.debug(
+            f"Task name still missing; requesting full status "
+            f"({self._task_name_requests}/{self.TASK_NAME_REQUEST_LIMIT})"
+        )
+        from .commands import PUSH_ALL
+
+        self._client.publish(PUSH_ALL)
+
+    def _is_printing(self) -> bool:
+        return self.gcode_state not in ("IDLE", "FAILED", "FINISH", "unknown")
+
+    def _active_print_identity(self) -> dict:
+        return {
+            "subtask_name": self._subtask_name,
+            "task_id": str(self.task_id),
+            "plate_idx": str(self.plate_idx),
+            "gcode_start_time": self._gcode_start_time,
+        }
+
+    def _active_print_record_path(self) -> Path:
+        return Path(self._client.cache_path) / "prints" / ACTIVE_PRINT_RECORD
+
+    def _update_active_print_record(self):
+        """Keep the restart record in step with the print that is running.
+
+        It is written once an ams_mapping and the print's name are both known, and rewritten if the
+        print's identity fills in later. Once the printer goes idle the record is deleted: the next
+        print needs an ams_mapping of its own, so a touchscreen reprint of the same file never
+        inherits the previous run's.
+        """
+        try:
+            if not self._is_printing():
+                self._active_print_record = None
+                if self.gcode_state != "unknown":
+                    self._delete_active_print_record()
+                if self._ams_mapping_unsaved and (
+                    time.monotonic() - self._ams_mapping_received_at > AMS_MAPPING_MAX_AGE
+                ):
+                    # The print this mapping was sent for never started.
+                    self._ams_mapping_unsaved = False
+                return
+            if not self._subtask_name:
+                return
+            if self._restore_pending:
+                # The first status after startup didn't identify the print yet.
+                self._restore_active_print_record()
+            self._save_active_print_record()
+        except Exception as e:
+            # Never let the restart record break MQTT processing.
+            LOGGER.warning(f"Unable to update the active print record: {e}")
+
+    def _delete_active_print_record(self):
+        if self._active_print_record_deleted:
+            return
+        self._active_print_record_deleted = True
+        try:
+            self._active_print_record_path().unlink(missing_ok=True)
+        except (OSError, TypeError) as e:
+            LOGGER.debug(f"Unable to delete the active print record: {e}")
+
+    def _save_active_print_record(self):
+
+        identity = self._active_print_identity()
+        if self._ams_mapping_unsaved:
+            record = {**identity, "ams_mapping": list(self.ams_mapping)}
+        elif self._active_print_record is not None and any(
+            self._active_print_record.get(key) != value for key, value in identity.items()
+        ):
+            record = {**self._active_print_record, **identity}
+        else:
+            return
+        record["start_time"] = self.start_time.isoformat() if self.start_time else None
+
+        self._ams_mapping_unsaved = False
+        self._active_print_record = record
+        self._active_print_record_deleted = False
+        try:
+            path = self._active_print_record_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = path.with_suffix(".tmp")
+            temp_path.write_text(json.dumps(record), encoding="utf-8")
+            os.replace(temp_path, path)
+            LOGGER.debug(f"Saved active print record: {record}")
+        except (OSError, TypeError) as e:
+            LOGGER.warning(f"Unable to save the AMS mapping for the active print: {e}")
+
+    def _restore_active_print_record(self):
+        """After a restart mid-print, recover the ams_mapping and start time the printer only sent at the start."""
+        self._restore_pending = False
+        if not self._is_printing() or self.ams_mapping:
+            return
+        if not self._subtask_name:
+            self._restore_pending = True
+            return
+        try:
+            path = self._active_print_record_path()
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, TypeError, ValueError) as e:
+            LOGGER.warning(f"Ignoring unreadable active print record: {e}")
+            return
+        if not isinstance(record, dict) or not isinstance(record.get("ams_mapping"), list):
+            LOGGER.warning(f"Ignoring malformed active print record {path}")
+            return
+
+        identity = self._active_print_identity()
+        for key in ACTIVE_PRINT_IDENTITY:
+            saved, current = str(record.get(key) or ""), identity[key]
+            if key == "gcode_start_time" and (saved in ("", "0") or current in ("", "0")):
+                # Not every printer reports it. It is only used to tell two runs of one file apart.
+                continue
+            if saved != current:
+                LOGGER.debug(f"Active print record is for another print ({key}: '{saved}' != '{current}')")
+                return
+
+        try:
+            self.ams_mapping = [int(index) for index in record["ams_mapping"]]
+        except (TypeError, ValueError):
+            LOGGER.warning(f"Ignoring malformed ams_mapping in active print record {path}")
+            return
+        if self.start_time is None and record.get("start_time"):
+            try:
+                self.start_time = datetime.fromisoformat(record["start_time"])
+            except (TypeError, ValueError):
+                LOGGER.debug(f"Ignoring invalid start_time in active print record: {record['start_time']}")
+        self._active_print_record = record
+        LOGGER.info(f"Restored AMS mapping {self.ams_mapping} for '{self._subtask_name}' after restart")
 
     # FTP implementation differences between P1 and X1 printers:
     # - X1 includes the path in the returned filenames for the NLST command
@@ -1530,6 +2094,7 @@ class PrintJob:
         ftps_search_paths: list[str] | None = None,
     ) -> list[RemoteMediaFile]:
         files: list[RemoteMediaFile] = []
+        errors: list[str] = []
         for source in sources:
             try:
                 source_files = source.list_files(
@@ -1545,7 +2110,30 @@ class PrintJob:
                 LOGGER.debug(
                     f"{source.name} failed listing {media_type}: {type(e)} Args: {e}"
                 )
+                errors.append(f"{source.name}: {type(e).__name__}: {e}")
+
+        self._report_media_reachability(media_type, sources, errors)
         return sort_newest_first(dedupe_remote_files(files))
+
+    def _report_media_reachability(
+        self, media_type: str, sources: list[RemoteMediaSource], errors: list[str]
+    ) -> None:
+        """Warn once when no media source could be read, and say when one works again."""
+        if not sources:
+            return
+        if len(errors) == len(sources):
+            if not self._media_unreachable_warned:
+                self._media_unreachable_warned = True
+                LOGGER.warning(
+                    f"Could not read the printer's storage to fetch {media_type} files "
+                    f"({'; '.join(errors)}). Print models and timelapses will not be cached "
+                    f"until Home Assistant can reach the printer on port 990 (FTPS)."
+                )
+        elif self._media_unreachable_warned:
+            self._media_unreachable_warned = False
+            LOGGER.info(
+                "The printer's storage is reachable again for model and timelapse downloads."
+            )
 
     def _download_remote_file_atomic(
         self,
@@ -1728,6 +2316,7 @@ class PrintJob:
         self,
         remote_files: list[RemoteMediaFile],
         filenames_to_try: list[str],
+        allow_newest_fallback: bool = True,
     ) -> list[RemoteMediaFile]:
         remote_files = [file for file in remote_files if "Metadata" not in file.path]
         for filename in filenames_to_try:
@@ -1774,12 +2363,31 @@ class PrintJob:
                 return aliases + remaining
 
         if self._subtask_name == "":
+            if not allow_newest_fallback:
+                # The newest 3mf is only a guess and often belongs to an older print. When the
+                # active print's own thumbnail is already loaded, keep it rather than guess.
+                LOGGER.debug(
+                    "Task name unknown and active cover already loaded; not guessing the newest 3mf."
+                )
+                return []
             LOGGER.debug("Falling back to newest remote 3mf file across media sources.")
             sorted_files = sort_newest_first(remote_files)
             if not sorted_files:
                 return []
             return self._remote_file_aliases(remote_files, sorted_files[0])
 
+        if remote_files:
+            # Without the names there is no telling whether the job's file is missing or named differently.
+            shown = [
+                file.path
+                for file in sort_newest_first(remote_files)[:MODEL_CANDIDATES_LOGGED]
+            ]
+            more = len(remote_files) - len(shown)
+            LOGGER.debug(
+                f"No model candidate matched task name '{self._subtask_name}' "
+                f"(tried {filenames_to_try}). Newest files on the printer: {shown}"
+                + (f" and {more} more" if more > 0 else "")
+            )
         return []
 
     def _model_cache_paths(self, remote_file: RemoteMediaFile) -> tuple[Path, Path]:
@@ -1876,17 +2484,26 @@ class PrintJob:
                 f"Failed downloading model {remote_file.path} from {remote_file.source}/"
                 f"{remote_file.storage}: {type(e)} Args: {e}"
             )
+            self._end_failed_model_download()
             return None
 
-    def _attempt_remote_model_download(self, sources: list[RemoteMediaSource]) -> str | None:
+    def _attempt_remote_model_download(
+        self,
+        sources: list[RemoteMediaSource],
+        allow_newest_fallback: bool = True,
+    ) -> str | None:
         filenames_to_try = self._model_filenames_to_try()
         remote_files = self._collect_remote_files(
             sources,
             media_type="model",
-            extensions=['.3mf'],
+            extensions=[".3mf"],
             ftps_search_paths=self.ftp_search_paths,
         )
-        selected_files = self._select_model_files(remote_files, filenames_to_try)
+        selected_files = self._select_model_files(
+            remote_files,
+            filenames_to_try,
+            allow_newest_fallback=allow_newest_fallback,
+        )
         if not selected_files:
             return None
 
@@ -2022,10 +2639,10 @@ class PrintJob:
         except ftplib.error_perm as e:
              if '550' not in str(e.args): # 550 is unavailable.
                  LOGGER.debug(f"Failed to download model at '{file_path}': {e}")
+             self._end_failed_model_download()
         except Exception as e:
             LOGGER.debug(f"Unexpected exception at '{file_path}': {type(e)} Args: {e}")
-            # Optionally add retry logic here
-            pass
+            self._end_failed_model_download()
         return None
 
     ftp_search_paths = ['/cache/', '/']
@@ -2076,65 +2693,18 @@ class PrintJob:
     
     def _find_latest_file(self, ftp, search_paths, extensions: list):
         # Look for the newest file with extension in directory.
+        from .media_sources import _parse_ftp_list_line
+
         file_list = []
         def parse_line(path: str, line: str):
             # Example line content:
             # -rw-r--r--    1 1000     1000      1632221 Jun 17  2025 video_2025-06-17_12-12-18.mp4
             # -rw-r--r--    1 1000     1000      1640240 Jun 18 00:27 video_2025-06-17_14-48-33.mp4
             # (retrieved on 12/16/2025)
-
-            # Match the line format: '-rw-rw-rw- 1 user group 1234 Jan 01 12:34 filename'
-            pattern_with_time_no_year      = r'^\S+\s+\d+\s+\S+\s+\S+\s+\d+\s+(\S+\s+\d+\s+\d+:\d+)\s+(.+)$'
-            # Match the line format: '-rw-rw-rw- 1 user group 1234 Jan 01 2024 filename'
-            pattern_without_time_just_year = r'^\S+\s+\d+\s+\S+\s+\S+\s+\d+\s+(\S+\s+\d+\s+\d+)\s+(.+)$'
-            match = re.match(pattern_with_time_no_year, line)
-            #LOGGER.debug(line)
-            if match:
-                timestamp_str, filename = match.groups()
-                _, extension = os.path.splitext(filename)
-                if extension in extensions:
-                    # Since these dates don't have the year we have to work it out. For the most part that is going to be
-                    # the current year, but we need to handle the case where the file is from December and now it's January
-                    # or the file is from January but it's currently December because we've just passed through the New Year.
-                    # The transition from without year to with year is ~6 months in the past.
-                    timestamp = datetime.strptime(timestamp_str, '%b %d %H:%M')
-                    timestamp = timestamp.replace(tzinfo=timezone.utc)
-                    utc_time_now = datetime.now().astimezone(timezone.utc)
-
-                    # Initially assume current year, then adjust if the parsed time would be more than ~6 months away from now
-                    timestamp = timestamp.replace(year=utc_time_now.year)
-                    delta = timestamp - utc_time_now
-                    six_months = timedelta(days=190) # Slightly more than 6 months to be safe
-
-                    # If the timestamp is more than six months in the future, it's really from the previous year. This will be a
-                    # common case for files from the previous year until we reach mid-year current time.
-                    if delta > six_months:
-                        timestamp = timestamp.replace(year=utc_time_now.year - 1)
-
-                    # If the timestamp is more than six months in the past, it's from next year. Should be rare but could happen
-                    # as the timezone the printer uses is not consistent. Sometimes it's UTC+8 (China), sometimes UTC, sometimes
-                    # local + day light savings. So we could end up with a slightly future time (ignoring year) that becomes way
-                    # in the past when we assign the current year right before new years.
-                    elif delta < -six_months:
-                        timestamp = timestamp.replace(year=utc_time_now.year + 1)
-
-                    return timestamp, f"{path}/{filename}" if path != '/' else f"/{filename}"
-                else:
-                    return None
-
-            match = re.match(pattern_without_time_just_year, line)
-            if match:
-                timestamp_str, filename = match.groups()
-                _, extension = os.path.splitext(filename)
-                if extension in extensions:
-                    timestamp = datetime.strptime(timestamp_str, '%b %d %Y')
-                    timestamp = timestamp.replace(tzinfo=timezone.utc)
-                    return timestamp, f"{path}/{filename}" if path != '/' else f"/{filename}"
-                else:
-                    return None
-            
-            LOGGER.debug(f"UNEXPECTED LIST LINE FORMAT: '{line}'")
-            return None
+            remote_file = _parse_ftp_list_line("model", path, line, extensions)
+            if remote_file is None:
+                return None
+            return remote_file.modified, remote_file.path
 
         # Attempt to find the model in one of many known directories
         for path in search_paths:
@@ -2146,16 +2716,11 @@ class PrintJob:
                 LOGGER.error(f"FTP list Exception. Type: {type(e)} Args: {e}")
                 pass
 
-
-        files = sorted(file_list, key=lambda file: file[0], reverse=True)
-        for file in files:
-            for extension in extensions:
-                if file[1].endswith(extension):
-                    if extension in extensions:
-                        LOGGER.debug(f"Found latest file {file[1]} with timestamp {file[0]}")
-                        return file[1]
-
-        return None
+        if not file_list:
+            return None
+        timestamp, latest_path = max(file_list, key=lambda file: file[0])
+        LOGGER.debug(f"Found latest file {latest_path} with timestamp {timestamp}")
+        return latest_path
 
     async def async_prune_print_history_files(self):
         loop = asyncio.get_event_loop()
@@ -2164,11 +2729,8 @@ class PrintJob:
     def prune_print_history_files(self):
         if self._client._test_mode:
             return
-        cache_file_path = os.path.join(self._client.cache_path, "prints")
-        self._prune_old_files(directory=cache_file_path,
-                              extensions=['.3mf'],
-                              keep=self._client._print_cache_count,
-                              extra_extensions=['.jpg', '.jpeg', '.png', '.slice_info.config', '.gcode'])
+        self._prune_print_history(keep=self._client._print_cache_count,
+                                  max_bytes=self._client._print_cache_max_mb * 1024 * 1024)
 
     async def async_prune_timelapse_files(self):
         loop = asyncio.get_event_loop()
@@ -2178,11 +2740,68 @@ class PrintJob:
         if self._client._test_mode:
             return
         LOGGER.debug("Pruning timelapse history")
+        self._prune_timelapses(keep=self._client._timelapse_cache_count)
+
+    async def async_clear_print_history_files(self):
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, self.clear_print_history_files)
+
+    def clear_print_history_files(self):
+        """Delete every cached print model and its extracted sidecars, ignoring print_cache_count."""
+        LOGGER.info("Clearing cached print history")
+        self._prune_print_history(keep=0)
+
+    async def async_clear_timelapse_files(self):
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, self.clear_timelapse_files)
+
+    def clear_timelapse_files(self):
+        """Delete every cached timelapse video and thumbnail, ignoring timelapse_cache_count."""
+        LOGGER.info("Clearing cached timelapses")
+        self._prune_timelapses(keep=0)
+
+    def _prune_print_history(self, keep: int, max_bytes: int = 0):
+        cache_dir = os.path.join(self._client.cache_path, "prints")
+        self._prune_old_files(
+            directory=cache_dir,
+            extensions=PRINT_CACHE_EXTENSIONS,
+            keep=keep,
+            extra_extensions=PRINT_CACHE_SIDECAR_EXTENSIONS,
+            max_bytes=max_bytes,
+        )
+        self._prune_old_files(
+            directory=cache_dir, extensions=[".gcode"], keep=1 if keep != 0 else 0
+        )
+
+    def _prune_timelapses(self, keep: int):
         cache_file_path = os.path.join(self._client.cache_path, "timelapse")
         self._prune_old_files(directory=cache_file_path,
-                              extensions=['.mp4','.avi','.mov'],
-                              keep=self._client._timelapse_cache_count,
-                              extra_extensions=['.jpg', '.jpeg', '.png'])
+                              extensions=TIMELAPSE_CACHE_EXTENSIONS,
+                              keep=keep,
+                              extra_extensions=TIMELAPSE_CACHE_SIDECAR_EXTENSIONS)
+        self._refresh_last_timelapse_path(Path(cache_file_path))
+
+    def _refresh_last_timelapse_path(self, timelapse_dir: Path):
+        """Keep last_timelapse_path pointing at a file that exists.
+
+        Pruning can delete the file, and after a restart nothing has been downloaded yet, so
+        fall back to the newest timelapse already in the cache.
+        """
+        if self.last_timelapse_path is not None and os.path.isfile(self.last_timelapse_path):
+            return
+
+        newest = None
+        if timelapse_dir.is_dir():
+            videos = [
+                path for path in timelapse_dir.rglob('*')
+                if path.is_file() and path.suffix.lower() in ('.mp4', '.avi', '.mov')
+            ]
+            if videos:
+                newest = str(max(videos, key=lambda path: path.stat().st_mtime))
+
+        if newest != self.last_timelapse_path:
+            self.last_timelapse_path = newest
+            self._client.callback("event_printer_data_update")
             
     def _cleanup_stale_part_files(self, dir_path: Path, older_than_seconds: int = 24 * 60 * 60) -> int:
         cutoff_time = time.time() - older_than_seconds
@@ -2200,21 +2819,33 @@ class PrintJob:
                 LOGGER.error(f"Failed to delete stale partial download {part_file}: {e}")
         return deleted_count
 
-    def _prune_old_files(self, directory: str, extensions: List[str], keep: int, extra_extensions=None):
+    @staticmethod
+    def _cache_entry_size(primary_file: Path, extra_extensions: List[str]) -> int:
+        """Size in bytes of a cached file plus any sidecars that are pruned with it."""
+        size = 0
+        base_name = os.path.splitext(primary_file)[0]
+        for path in [str(primary_file)] + [base_name + ext for ext in extra_extensions]:
+            try:
+                size += os.path.getsize(path)
+            except OSError:
+                pass
+        return size
+
+    def _prune_old_files(self, directory: str, extensions: List[str], keep: int, extra_extensions=None, max_bytes: int = 0):
         dir_path = Path(directory)
         if not dir_path.is_dir():
             return
 
         self._cleanup_stale_part_files(dir_path)
 
-        if keep == -1:
+        if keep == -1 and max_bytes <= 0:
             # Cache pruning is disabled.
             LOGGER.debug("Skipping as pruning is disabled.")
             return
 
         if extra_extensions is None:
             extra_extensions = []
-        
+
         LOGGER.debug(f"{dir_path}")
 
         extension_set = {extension.lower() for extension in extensions}
@@ -2228,11 +2859,26 @@ class PrintJob:
         # Sort files by last modification time, newest first
         matching_files.sort(key=lambda x: os.path.getmtime(x), reverse=True)
 
-        # Files to delete: those beyond the 'keep' most recent
-        old_files = matching_files[keep:]
+        # Files to delete: those beyond the 'keep' most recent (-1 keeps any number)
+        if keep == -1:
+            kept_files, old_files = matching_files, []
+        else:
+            kept_files, old_files = matching_files[:keep], matching_files[keep:]
 
         LOGGER.debug(f"Keeping up to {keep} files. Deleting {len(old_files)} excess files.")
-        
+
+        if max_bytes > 0:
+            # Also enforce a total size limit across each kept file and its sidecars. The newest
+            # file is always kept so the active print's model is never removed.
+            total_bytes = 0
+            for index, primary_file in enumerate(kept_files):
+                total_bytes += self._cache_entry_size(primary_file, extra_extensions)
+                if index > 0 and total_bytes > max_bytes:
+                    over_limit = kept_files[index:]
+                    LOGGER.debug(f"Cache exceeds {max_bytes} bytes. Deleting {len(over_limit)} more files.")
+                    old_files = over_limit + old_files
+                    break
+
         for primary_file in old_files:
             try:
                 os.remove(primary_file )
@@ -2321,11 +2967,12 @@ class PrintJob:
                 sources,
                 media_type="timelapse",
                 extensions=video_extensions,
-                ftps_search_paths=['/timelapse'],
+                ftps_search_paths=["/timelapse"],
             )
             if not candidates:
                 LOGGER.debug("No remote timelapse candidates found.")
             else:
+                download_errors: list[str] = []
                 selected_aliases = self._remote_file_aliases(candidates, candidates[0])
                 for remote_file in selected_aliases:
                     source = next((item for item in sources if item.name == remote_file.source), None)
@@ -2368,11 +3015,23 @@ class PrintJob:
                             self._download_remote_file_atomic(source, remote_file, local_file_path)
 
                         self._download_timelapse_thumbnail(source, remote_file, local_file_path)
+                        self.last_timelapse_path = str(local_file_path)
+                        LOGGER.debug(f"Latest timelapse available at '{self.last_timelapse_path}'")
+                        self._client.callback("event_timelapse_downloaded")
                         break
                     except Exception as e:
                         LOGGER.debug(
                             f"Failed downloading timelapse {remote_file.path} from "
                             f"{remote_file.source}/{remote_file.storage}: {type(e)} Args: {e}"
+                        )
+                        download_errors.append(
+                            f"{remote_file.source}/{remote_file.storage}: {type(e).__name__}: {e}"
+                        )
+                else:
+                    if download_errors:
+                        LOGGER.warning(
+                            f"Could not download timelapse '{candidates[0].name}' from the printer "
+                            f"({'; '.join(download_errors)})."
                         )
         finally:
             self._close_remote_media_sources(sources)
@@ -2391,7 +3050,7 @@ class PrintJob:
             return
         
         self._download_task_data_from_cloud()
-        if self._client.ftp_enabled:
+        if self._client.model_download_enabled:
             self._download_task_data_from_printer()
 
     def _download_task_data_from_printer(self):
@@ -2407,6 +3066,9 @@ class PrintJob:
     def _clear_model_data(self):
         LOGGER.debug("Clearing model data")
         self._loaded_model_data = False
+        self._model_metadata_loaded = False
+        self._cloud_task_retries = 0
+        self._next_cloud_task_retry_at = None
         self._client._device.cover_image.set_image(None)
         self._clear_pick_data()
         # These figures describe one specific job. If they survive and the next
@@ -2414,8 +3076,8 @@ class PrintJob:
         # reported as this one's.
         self.print_weight = 0
         self.print_length = 0
-        self._ams_print_weights = [0.0] * AMS_HT_UNIT_END # TODO: Convert to a dict in the future?
-        self._ams_print_lengths = [0.0] * AMS_HT_UNIT_END # TODO: Convert to a dict in the future?
+        self._ams_print_weights = {}
+        self._ams_print_lengths = {}
         self.gcode_file_downloaded = ""
 
     def _clear_pick_data(self):
@@ -2481,6 +3143,74 @@ class PrintJob:
 
         return False
 
+    @staticmethod
+    def _pick_image_names(*plates) -> list[str]:
+        """Pick image filenames to look for, in order, ending with the single-plate pick_1.png."""
+        names = []
+        for plate in (*plates, "1"):
+            if plate and f"pick_{plate}.png" not in names:
+                names.append(f"pick_{plate}.png")
+        return names
+
+    def _read_active_metadata_file(self, source: RemoteMediaSource, remote_path: str) -> bytes | None:
+        """Read one file from the active print's Metadata directory over TCP 6000."""
+        remote_file = RemoteMediaFile(
+            name=os.path.basename(remote_path),
+            path=remote_path,
+            size=0,
+            media_type="model",
+            source=source.name,
+            storage="",
+        )
+        local_path = Path(self._client.cache_path) / "prints" / f"active-{remote_file.name}"
+        try:
+            self._download_remote_file_atomic(source, remote_file, local_path)
+            return local_path.read_bytes() or None
+        except Exception as e:
+            LOGGER.debug(f"Direct active metadata lookup failed for {remote_path}: {type(e)} Args: {e}")
+            return None
+
+    def _try_active_metadata_from_printer(self, sources: list[RemoteMediaSource]) -> bool:
+        """Load the active print's pick image and slice info directly from the printer.
+
+        The P2S (like the X1/H2) keeps the running job's Metadata on a RAM drive that FTPS
+        can't see, so when no 3mf is found this is the only way to get the pick image.
+        """
+        if not self.gcode_file or not self.plate_idx:
+            return False
+
+        metadata_dir = self.gcode_file.replace("\\", "/").rsplit("/", 1)[0]
+        for source in sources:
+            if source.name != Tcp6000MediaSource.name:
+                continue
+
+            pick_image_bytes = None
+            for pick_name in self._pick_image_names(str(self.plate_idx)):
+                pick_image_bytes = self._read_active_metadata_file(source, f"{metadata_dir}/{pick_name}")
+                if pick_image_bytes:
+                    break
+
+            slice_info_bytes = self._read_active_metadata_file(source, f"{metadata_dir}/slice_info.config")
+            if slice_info_bytes:
+                plate_json_bytes = self._read_active_metadata_file(
+                    source, f"{metadata_dir}/plate_{self.plate_idx}.json"
+                )
+                if self._parse_and_apply_model_metadata(
+                    slice_info_bytes=slice_info_bytes,
+                    plate_json_bytes=plate_json_bytes,
+                    pick_image_bytes=pick_image_bytes,
+                ):
+                    LOGGER.debug(f"Loaded active metadata directly from {metadata_dir}")
+                    return True
+
+            if pick_image_bytes:
+                # No usable slice info, so objects can't be named, but the image itself is still useful.
+                self._client._device.pick_image.set_image(pick_image_bytes)
+                LOGGER.debug(f"Loaded active pick image directly from {metadata_dir}")
+                return True
+
+        return False
+
     def _parse_and_apply_model_metadata(
         self,
         slice_info_bytes: bytes,
@@ -2506,12 +3236,13 @@ class PrintJob:
             print_length = 0
             plate_number = None
             _printable_objects = {}
-            filament_count = len(self.ams_mapping)
+            filament_slots = self._filament_slot_indexes()
+            filament_count = len(filament_slots)
             plate_filament_count = len(plate.findall('filament'))
 
             # Reset filament data
-            self._ams_print_weights = [0.0] * AMS_HT_UNIT_END # TODO: Convert to a dict in the future?
-            self._ams_print_lengths = [0.0] * AMS_HT_UNIT_END # TODO: Convert to a dict in the future?
+            self._ams_print_weights = {}
+            self._ams_print_lengths = {}
 
             if cover_image_bytes is not None:
                 self._client._device.cover_image.set_image(cover_image_bytes)
@@ -2556,15 +3287,21 @@ class PrintJob:
 
                         # Filament count should be greater than the zero-indexed filament ID
                         if filament_count > filament_index:
-                            ams_index = self.ams_mapping[filament_index]
-                            ams_name = ams_slot_name(ams_index)
+                            ams_index = filament_slots[filament_index]
+                            ams_name = ams_slot_name(ams_index) if ams_index is not None else None
                             if ams_name is not None:
                                 # We add the filament as you can map multiple slicer filaments to the same physical filament.
-                                self._ams_print_weights[ams_index] += float(metadata.get('used_g'))
-                                self._ams_print_lengths[ams_index] += float(metadata.get('used_m'))
+                                self._ams_print_weights[ams_index] = (
+                                    self._ams_print_weights.get(ams_index, 0.0)
+                                    + float(metadata.get("used_g"))
+                                )
+                                self._ams_print_lengths[ams_index] = (
+                                    self._ams_print_lengths.get(ams_index, 0.0)
+                                    + float(metadata.get("used_m"))
+                                )
                                 log_label = ams_name
                             else:
-                                LOGGER.debug(f"ams_mapping: {self.ams_mapping}")
+                                LOGGER.debug(f"ams_mapping: {self.ams_mapping} mapping: {self._tray_mapping}")
                         elif plate_filament_count > 0:
                             # Multi filament print but the AMS mapping is unknown
                             # The data is only sent in the mqtt payload once and isn't part of the 'full' data so the integration must be
@@ -2582,6 +3319,7 @@ class PrintJob:
                         LOGGER.error(f"Failed to parse filament data: {e}")
 
             self.print_length = print_length
+            self._model_metadata_loaded = True
 
             if pick_image_bytes is not None and plate_number is not None:
                 try:
@@ -2600,6 +3338,21 @@ class PrintJob:
         except Exception as e:
             LOGGER.error(f"Error parsing slice_info.config metadata: {e}")
             return False
+
+    def _log_cloud_task_hint(self) -> None:
+        """Say how to get the print figures when the printer won't hand over the job's file.
+
+        H2D firmware keeps jobs sent from Bambu Studio on internal storage, which it won't list for
+        the integration (#2417). The cloud task carries the same weight, cover and AMS usage.
+        """
+        if self._cloud_task_hint_logged or self._client.bambu_cloud.auth_token != "":
+            return
+        self._cloud_task_hint_logged = True
+        LOGGER.warning(
+            "Couldn't read this print's file from the printer, so print weight, cover image and filament "
+            "usage stay empty. Sign in to Bambu Cloud in the integration's options to get them from the "
+            "cloud print task instead."
+        )
 
     def _attempt_direct_metadata_download(self) -> bool:
         """Attempt to download slice_info.config and plate image directly via FTPS (e.g. for P1/P2/A1 printers in LAN mode)."""
@@ -2672,8 +3425,13 @@ class PrintJob:
                     LOGGER.debug(f"Failed to download {target_plate_json}: {e}")
 
             pick_image_bytes = None
-            target_pick = f"pick_{target_plate}.png"
-            if target_pick in files:
+            # Like the cover, single-plate exports can name the pick image pick_1.png
+            # whatever the plate index is.
+            target_pick = next(
+                (name for name in self._pick_image_names(target_plate, active_plate) if name in files),
+                None,
+            )
+            if target_pick:
                 try:
                     pick_buf = io.BytesIO()
                     ftp.retrbinary(f"RETR {target_pick}", pick_buf.write)
@@ -2703,8 +3461,11 @@ class PrintJob:
         sources = self._remote_media_sources()
         try:
             cover_loaded = self._try_active_cover_from_printer(sources)
-            for i in range(1,13):
-                model_file_path = self._attempt_remote_model_download(sources)
+            for i in range(1, 13):
+                model_file_path = self._attempt_remote_model_download(
+                    sources,
+                    allow_newest_fallback=not cover_loaded,
+                )
                 if model_file_path is not None:
                     break
 
@@ -2721,16 +3482,25 @@ class PrintJob:
                             cover_loaded = self._try_active_cover_from_printer(sources)
                 else:
                     break
+
+            metadata_loaded = False
+            if model_file_path is None:
+                LOGGER.debug("No model .3mf file found. Attempting direct metadata download from printer...")
+                # FTPS first; then the active job's Metadata over TCP 6000, which needs the sources still open.
+                metadata_loaded = (
+                    self._attempt_direct_metadata_download()
+                    or self._try_active_metadata_from_printer(sources)
+                )
         finally:
             self._close_remote_media_sources(sources)
 
         if model_file_path is None:
-            LOGGER.debug("No model .3mf file found. Attempting direct metadata download from printer...")
-            if self._attempt_direct_metadata_download():
+            if metadata_loaded:
                 LOGGER.info("Direct metadata download from printer succeeded.")
                 self.prune_print_history_files()
                 return True
             LOGGER.debug("Direct metadata download also failed.")
+            self._log_cloud_task_hint()
             if not cover_loaded:
                 self._next_model_retry_at = time.monotonic() + 300
                 self._loaded_model_data = False
@@ -2806,8 +3576,9 @@ class PrintJob:
                         break
 
                 pick_image_bytes = None
-                for pc in [f"Metadata/pick_{target_plate}.png", f"Metadata/pick_{active_plate_number}.png", "Metadata/pick_1.png"]:
-                    if pc and pc.lower() in namelist_map:
+                for pick_name in self._pick_image_names(target_plate, active_plate_number):
+                    pc = f"Metadata/{pick_name}"
+                    if pc.lower() in namelist_map:
                         pick_image_bytes = archive.read(namelist_map[pc.lower()])
                         break
 
@@ -2893,17 +3664,83 @@ class PrintJob:
         if self._client.bambu_cloud.auth_token == "":
             return
 
-        self._task_data = self._client.bambu_cloud.get_latest_task_for_printer(self._client._serial)
-        self._ams_print_weights = [0.0] * AMS_HT_UNIT_END # TODO: Convert to a dict in the future?
-        self._ams_print_lengths = [0.0] * AMS_HT_UNIT_END # TODO: Convert to a dict in the future?
+        self._apply_cloud_task(self._fetch_cloud_task())
+
+    def _cloud_task_ids(self) -> frozenset[str]:
+        """The ids the running job's cloud task can have, empty if the printer reported none."""
+        # Newer firmware reports the cloud task's id in both fields, older firmware two different ids.
+        return frozenset(str(value) for value in (self.task_id, self.subtask_id) if value) - {"0"}
+
+    def _fetch_cloud_task(self) -> dict | None:
+        retry = min(self._cloud_task_retries, len(CLOUD_TASK_RETRY_DELAYS) - 1)
+        self._next_cloud_task_retry_at = time.monotonic() + CLOUD_TASK_RETRY_DELAYS[retry]
+        return self._client.bambu_cloud.get_latest_task_for_printer(self._client._serial, self._cloud_task_ids())
+
+    def _is_own_cloud_task(self, task: dict) -> bool:
+        return str(task.get('id')) in self._cloud_task_ids()
+
+    def _is_previous_cloud_task(self, task: dict) -> bool:
+        """Whether this task can only belong to a job before the one that is running."""
+        return (
+            self._is_printing()
+            and self._print_type != "local"
+            and not self._is_own_cloud_task(task)
+            and task.get('status') in CLOUD_TASK_ENDED_STATUSES
+        )
+
+    def _is_unconfirmed_cloud_task(self, task: dict) -> bool:
+        """Whether this task may not be the running job's, as far as the printer's ids can tell."""
+        if self._cloud_task_ids():
+            return not self._is_own_cloud_task(task)
+        return self._is_previous_cloud_task(task)
+
+    def _cloud_task_retry_due(self) -> bool:
+        if not self._is_printing() or self._print_type != "cloud":
+            return False
+        if self._client.bambu_cloud.auth_token == "":
+            return False
+        if self._model_metadata_loaded or self._ftpThread is not None:
+            return False
+        if self._cloud_task_retries >= len(CLOUD_TASK_RETRY_DELAYS):
+            return False
+        if self._next_cloud_task_retry_at is None or time.monotonic() < self._next_cloud_task_retry_at:
+            return False
+        return (
+            self._task_data is None
+            or not self._task_data.get('weight')
+            or self._is_unconfirmed_cloud_task(self._task_data)
+        )
+
+    def _retry_cloud_task(self):
+        LOGGER.debug("RETRYING CLOUD TASK FOR ACTIVE PRINT")
+        self._cloud_task_retries += 1
+        task = self._fetch_cloud_task()
+        if task is None or self._is_unconfirmed_cloud_task(task):
+            return
+        # Applying a task downloads its cover, so don't repeat that for one that still has no weight.
+        already_applied = self._task_data is not None and self._task_data.get('id') == task.get('id')
+        if already_applied and not task.get('weight'):
+            return
+        self._apply_cloud_task(task)
+
+    def _apply_cloud_task(self, task: dict | None):
+        self._task_data = task
+        self._ams_print_weights = {}
+        self._ams_print_lengths = {}
         if self._task_data is None:
             LOGGER.debug("No bambu cloud task data found for printer.")
             self._client._device.cover_image.set_image(None)
             self.print_weight = 0
             self.print_length = 0
             self.print_bed_type = "unknown"
-            self.start_time = None
-            self.end_time = None
+            # A failed cloud lookup mid-print (an outage) says nothing about the running job's times.
+            if not self._is_printing():
+                self.start_time = None
+                self.end_time = None
+        elif self._is_previous_cloud_task(task):
+            LOGGER.debug("Newest bambu cloud task belongs to an earlier print.")
+            self.print_weight = 0
+            self.print_length = 0
         else:
             LOGGER.debug("Updating bambu cloud task data found for printer.")
             # For local prints with FTP available, the printer's 3mf is the
@@ -2943,7 +3780,10 @@ class PrintJob:
 
             status = self._task_data['status']
             LOGGER.debug(f"CLOUD PRINT STATUS: {status}")
-            if status == 4:
+            # The same staleness guard as the print figures: for a local FTP print the
+            # newest cloud task can be an older job, and its start time would then be
+            # counted as usage hours when this print ends.
+            if status == 4 and use_cloud_task:
                 # If we generate the start time (not X1), then rely more heavily on the cloud task data and
                 # do so uniformly so we always have matched start/end times.
                 # "startTime": "2023-12-21T19:02:16Z"
@@ -2958,16 +3798,9 @@ class PrintJob:
                     self.start_time = cloud_dt.astimezone(tz.UTC)
                     LOGGER.debug(f"CLOUD START TIME2: {self.start_time}")
 
-                # "endTime": "2023-12-21T19:02:35Z"
-                cloud_time_str = self._task_data.get('endTime', "")
-                LOGGER.debug(f"CLOUD END TIME1: {self.end_time}")
-                if cloud_time_str != "":
-                    cloud_dt = parser.parse(cloud_time_str)
-                    if cloud_dt.tzinfo is None:
-                        cloud_dt = cloud_dt.replace(tzinfo=tz.UTC)
-                    # Convert everything to UTC-aware datetime
-                    self.end_time = cloud_dt.astimezone(tz.UTC)
-                    LOGGER.debug(f"CLOUD END TIME2: {self.end_time}")
+                # A running task's "endTime" is a placeholder seconds after its "startTime", not the
+                # expected finish, so the end time stays the one worked out from mc_remaining_time.
+                # Taking it here sent the end time back to the start time on every refresh (#2388).
 
     def _identify_objects_in_pick_image(self, image: Image) -> set:
         LOGGER.debug(f"Processing the pick image for objects")
@@ -3123,6 +3956,7 @@ class Info:
     door_open: bool
     top_cover_open: bool
     airduct_mode: int
+    name: str | None
         
     _ip_address: str
     _force_ip: bool
@@ -3131,6 +3965,7 @@ class Info:
         self._client = client
 
         self.serial = self._client._serial
+        self.name = None # Unknown until the printer is renamed, no other payload carries it.
         self.device_type = self._client._device_type
         self.wifi_signal = 0
         self.wifi_sent = datetime.now()
@@ -3195,6 +4030,26 @@ class Info:
         self.hw_ver = get_hw_version(modules, self.hw_ver)
         self.sw_ver = get_sw_version(modules, self.sw_ver)
         self._client.callback("event_printer_info_update")
+
+    def name_update(self, data):
+        # Sent by the printer when it is renamed, e.g. in Bambu Studio or Bambu Handy.
+        #
+        # Example payload:
+        # {
+        #     "update": {
+        #         "name": "My P1S",
+        #         "reason": "success",
+        #         "result": "success",
+        #         "sequence_id": "0"
+        #     }
+        # }
+        if not isinstance(data, dict) or str(data.get("result")).lower() != "success":
+            return
+        name = data.get("name")
+        if not isinstance(name, str) or name.strip() == "":
+            return
+        self.name = name
+        self._client.callback("event_printer_name_update")
 
     def print_update(self, data) -> bool:
         old_data = f"{self.__dict__}"
@@ -3573,7 +4428,7 @@ class HotendRack:
 
     @property
     def can_move(self) -> bool:
-        """Only permit H3C rack movement when the reported state is safe."""
+        """Only permit Swaptek rack movement when the reported state is safe."""
         with self._move_lock:
             device = self._client._device
             return bool(
@@ -3587,7 +4442,7 @@ class HotendRack:
             )
 
     def move(self, direction: str) -> bool:
-        """Publish an H3C rack movement request, not an assumed result."""
+        """Publish a Swaptek rack movement request, not an assumed result."""
         action = {"up": 1, "down": 2}.get(direction)
         with self._move_lock:
             if action is None or not self.can_move:
@@ -3649,7 +4504,12 @@ class HotendRack:
 
     @property
     def is_swaptek(self) -> bool:
-        return self._client._device.info.device_type == Printers.H3C
+        return self.tool_count is not None
+
+    @property
+    def tool_count(self) -> int | None:
+        """How many PrintTools the printer's Swaptek rack holds, or None without one."""
+        return SWAPTEK_TOOL_COUNT.get(self._client._device.info.device_type)
 
     def linked_filament(self, slot_id: int):
         """Return the nonempty spool explicitly linked by the printer."""
@@ -3717,7 +4577,8 @@ class HotendRack:
                 changed = True
 
         # Initialize rack slots that don't exist yet
-        for slot_id in (range(16, 25) if self.is_swaptek else self.RACK_SLOT_IDS):
+        tool_count = self.tool_count
+        for slot_id in (range(16, 16 + tool_count) if tool_count else self.RACK_SLOT_IDS):
             if slot_id not in self.hotends: 
                 self.hotends[slot_id] = Hotend(slot_id)
 
@@ -3729,7 +4590,7 @@ class HotendRack:
                     # addr_id identifies the PrintTool even while its live id is 0
                     # on the carriage. Parked ids are 16 + addr_id.
                     address = entry.get("addr_id")
-                    if isinstance(address, int) and 0 <= address < 9:
+                    if isinstance(address, int) and 0 <= address < tool_count:
                         slot_id = 16 + address
                         if isinstance(nid, int) and nid < 16:
                             if self.mounted_slot_id != slot_id:
@@ -3762,12 +4623,23 @@ class HotendRack:
         return changed
 
 
+# The AMS occasionally reports a single wildly wrong temperature/humidity sample
+# (e.g. 28 C -> 88 C -> 28 C), which shows up as spikes in history (#2134). A jump
+# larger than this is held back until the next reading confirms it.
+AMS_READING_SPIKE_THRESHOLDS = {
+    "temperature": 5.0,  # degrees C between consecutive readings
+    "humidity": 5,       # percentage points between consecutive readings
+}
+
+
 @dataclass
 class AMSInstance:
     """Return all AMS instance related info"""
     model: str
     tray: list[AMSTray]
     zones: dict[int, dict] = field(default_factory=dict)
+    # The rack AMS model in the unit's status, which can arrive before its version module
+    reported_model: str | None = None
 
     _active: bool = False
     serial: str = ""
@@ -3783,13 +4655,17 @@ class AMSInstance:
     drying_filament: str = ""
     connected_nozzle: str | None = None
     status: str = "idle"
+    _accepted_readings: dict = field(default_factory=dict, repr=False)
+    _unconfirmed_readings: dict = field(default_factory=dict, repr=False)
 
     def __init__(self, client, model, index):
         self.model = model
         self.index = index
         self.zones = {}
-        if model == "AMS 3H":
-            self.tray = [AMSTray(client) for _ in range(9)]
+        self._accepted_readings = {}
+        self._unconfirmed_readings = {}
+        if model in RACK_AMS_SLOT_COUNT:
+            self.tray = [AMSTray(client) for _ in range(RACK_AMS_SLOT_COUNT[model])]
         elif index >= 128:
             self.tray = [None]
             self.tray[0] = AMSTray(client)
@@ -3800,11 +4676,41 @@ class AMSInstance:
             self.tray[2] = AMSTray(client)
             self.tray[3] = AMSTray(client)
 
+    def set_slot_count(self, client, count: int) -> None:
+        """Match the trays to the unit's slots, keeping those already there."""
+        missing = max(count - len(self.tray), 0)
+        self.tray = self.tray[:count] + [AMSTray(client) for _ in range(missing)]
+
+    def accept_reading(self, attribute: str, value) -> bool:
+        """Return whether a sensor reading should be applied, rejecting one-off spikes.
+
+        A reading close to the last accepted one is applied immediately. A large jump is
+        held back and only applied when the following reading lands close to it, so a
+        genuine step change is delayed by one message while a single glitch is dropped.
+        """
+        threshold = AMS_READING_SPIKE_THRESHOLDS.get(attribute)
+        if threshold is None:
+            return True
+        last = self._accepted_readings.get(attribute)
+        unconfirmed = self._unconfirmed_readings.pop(attribute, None)
+        is_plausible = (
+            last is None
+            or abs(value - last) <= threshold
+            or (unconfirmed is not None and abs(value - unconfirmed) <= threshold)
+        )
+        if not is_plausible:
+            LOGGER.debug("Holding AMS %s %s reading %s (last accepted %s) until confirmed",
+                         self.index, attribute, value, last)
+            self._unconfirmed_readings[attribute] = value
+            return False
+        self._accepted_readings[attribute] = value
+        return True
+
     @property
     def device_name_suffix(self) -> str:
-        """Use the model name for AMS 3H instead of treating its bus ID as a count."""
-        if self.model == "AMS 3H":
-            return "AMS_3H"
+        """Use the model name for a rack AMS instead of treating its bus ID as a count."""
+        if self.model in RACK_AMS_SLOT_COUNT:
+            return self.model.replace(" ", "_")
         return f"AMS_{self.index + 1 if self.index < 128 else self.index}"
 
     @property
@@ -3828,6 +4734,47 @@ class AMSInstance:
         return remaining > 0 if remaining is not None else None
 
 
+# The H3C reports a 2.85 mm spool in AMS 3H slot k as virtual slot 255 - k instead of as
+# AMS tray k. Bambu Studio maps the P3C's virtual slots onto its PrintTools the same way. Ids 255
+# and 254 stay with the external spools, as on every other printer.
+RACK_AMS_VIRTUAL_SLOT_IDS = range(247, 254)
+# Tray state used when a loaded vir_slot entry carries no `state` field of its own. Without it,
+# the tray keeps the state the AMS reported for it (no spool), which would hide the spool.
+RACK_AMS_VIRTUAL_SLOT_LOADED_STATE = (AMSTrayStateFlags.SPOOL | AMSTrayStateFlags.METADATA
+                                    | AMSTrayStateFlags.STEADY)
+
+
+def extruder_slot(value: int) -> tuple[int, int]:
+    """Split an extruder `snow`/`star` value (unit << 8 | tray) into (ams index, tray index)."""
+    if value == 0xFF:
+        # Sent instead of 0xFFFF for "no tray" (the X1C does so when idle), like the legacy
+        # tray_now/tray_tar. Splitting it would give AMS 0.
+        return 255, 255
+    return value >> 8, value & 0xFF
+
+
+def _virtual_slot_loaded(entry: dict) -> bool:
+    """True when a vir_slot entry reports a mounted spool."""
+    if "state" in entry:
+        try:
+            return ams_tray_spool_loaded(int(entry["state"]))
+        except (TypeError, ValueError):
+            return False
+    tray_type = entry.get("tray_type")
+    return bool(entry.get("tray_info_idx")) or bool(tray_type and tray_type != "Empty")
+
+
+def _parse_ams_info(value) -> int | None:
+    """The `info` bits of an AMS status entry, sent as a hex string or a number."""
+    if value is None:
+        return None
+    try:
+        return int(value, 16) if isinstance(value, str) else int(value)
+    except (TypeError, ValueError, OverflowError):
+        LOGGER.debug("Ignoring invalid AMS info: %r", value)
+        return None
+
+
 @dataclass
 class AMSList:
     """Return all AMS related info"""
@@ -3836,6 +4783,8 @@ class AMSList:
     _nozzle_tray_index: dict
     _nozzle_ams_index: dict
     _nozzle_target_ams_index: dict
+    _nozzle_has_filament: dict
+    _extruder_info_reported: bool = False
     _ams_status: int = 0
     _first_initialization_done: bool = False
 
@@ -3844,12 +4793,99 @@ class AMSList:
         self._nozzle_tray_index = { 0: 0, 1: 0, 15: 0}
         self._nozzle_ams_index = { 0: 0, 1: 0, 15: 0}
         self._nozzle_target_ams_index = { 0: 255, 1: 255, 15: 255}
+        # Filament sensor state of each extruder (0 = right or only, 1 = left).
+        self._nozzle_has_filament = {0: False, 1: False}
+        self._extruder_info_reported = False
         self.data = {}
+        # Latest vir_slot payload per rack AMS virtual slot id.
+        self._virtual_slots: dict[int, dict] = {}
+        # Last per-tray `state` the AMS itself reported, keyed by (ams index, tray index).
+        self._reported_tray_states: dict[tuple[int, int], int] = {}
+        # Rack AMS tray indices currently showing virtual slot filament.
+        self._virtual_overlaid_trays: frozenset[int] = frozenset()
+
+    def _rack_ams_index(self) -> int | None:
+        return next((index for index, ams in self.data.items() if ams.model in RACK_AMS_SLOT_COUNT), None)
+
+    def _rack_ams_module_index(self, module: dict, model: str) -> int | None:
+        """Resolve the unit id a rack AMS version module belongs to.
+
+        Some firmware (e.g. H3C 01.00.02.00) reports the module as a bare "n10a" with no id
+        (#2305), so fall back to the unit the status reports as that model. Until it does, the
+        module is skipped; the version is requested again once the unit shows up.
+        """
+        _, _, suffix = module["name"].partition("/")
+        for explicit in (module.get("id"), suffix):
+            try:
+                return int(explicit)
+            except (TypeError, ValueError):
+                continue
+        matching = [index for index, ams in self.data.items() if ams.reported_model == model]
+        return matching[0] if len(matching) == 1 else None
+
+    def _resolve_virtual_slot(self, ams_index: int, tray_index: int) -> tuple[int, int]:
+        """Map a rack AMS virtual slot id onto its unit and tray."""
+        if ams_index in RACK_AMS_VIRTUAL_SLOT_IDS:
+            rack_ams_index = self._rack_ams_index()
+            if rack_ams_index is not None:
+                return rack_ams_index, 255 - ams_index
+        return ams_index, tray_index
+
+    def extruder_ams_slot(self, extruder_id: int) -> tuple[int, int]:
+        """The (ams index, tray index) the given extruder points at (0 = right or only, 1 = left)."""
+        return self._resolve_virtual_slot(
+            self._nozzle_ams_index[extruder_id], self._nozzle_tray_index[extruder_id]
+        )
+
+    def extruder_tray(self, extruder_id: int):
+        """The AMS tray or external spool the given extruder points at, None when it has none."""
+        ams_index, tray_index = self.extruder_ams_slot(extruder_id)
+        if ams_index in (255, 254):
+            if tray_index == 255:
+                return None
+            return self._client._device.external_spool[255 - ams_index]
+        ams = self.data.get(ams_index)
+        if ams is None or not 0 <= tray_index < len(ams.tray):
+            return None
+        return ams.tray[tray_index]
+
+    def extruder_loaded_tray(self, extruder_id: int):
+        """The tray whose filament is in the given extruder, None when it holds none.
+
+        Bambu Studio draws the feed line of each extruder the same way: from the
+        slot the extruder points at, only while its filament sensor detects filament.
+        """
+        if not self.extruder_has_filament(extruder_id):
+            return None
+        return self.extruder_tray(extruder_id)
+
+    def _active_slot(self) -> tuple[int, int]:
+        return self.extruder_ams_slot(self._client._device.extruder.active_nozzle_index)
+
+    def extruder_has_filament(self, extruder_id: int) -> bool:
+        """True when the filament sensor of the given extruder detects filament."""
+        return self._nozzle_has_filament.get(extruder_id, False)
+
+    def is_slot_loaded(self, ams_index: int, tray_index: int) -> bool:
+        """True when any extruder, not only the active one, is loaded from the given slot.
+
+        Same rule as Bambu Studio: the extruder must point at the slot and its
+        filament sensor must detect filament.
+        """
+        return any(
+            self._nozzle_has_filament[extruder_id]
+            and self._resolve_virtual_slot(
+                self._nozzle_ams_index[extruder_id],
+                self._nozzle_tray_index[extruder_id],
+            )
+            == (ams_index, tray_index)
+            for extruder_id in (0, 1)
+        )
 
     @property
     def target_ams_index(self):
         active_nozzle = self._client._device.extruder.active_nozzle_index
-        return self._nozzle_target_ams_index[active_nozzle]
+        return self._resolve_virtual_slot(self._nozzle_target_ams_index[active_nozzle], 0)[0]
 
     def _status_description(self) -> str:
         main = (self._ams_status >> 8) & 0xFF
@@ -3859,31 +4895,27 @@ class AMSList:
         return AMS_STATUS_MAIN.get(main, "unknown")
 
     @property
+    def status(self) -> str:
+        """Printer-wide filament status. Unlike the per-AMS status, this also covers
+        filament changes that involve no AMS unit, such as the external spool."""
+        return self._status_description()
+
+    @property
     def active_ams_index(self):
-        active_nozzle = self._client._device.extruder.active_nozzle_index
-        return self._nozzle_ams_index[active_nozzle]
-    
+        return self._active_slot()[0]
+
     @property
     def active_tray_index(self):
-        active_nozzle = self._client._device.extruder.active_nozzle_index
-        return self._nozzle_tray_index[active_nozzle]
-    
+        return self._active_slot()[1]
+
+    @property
+    def active_slot(self) -> tuple[int, int]:
+        """(ams index, tray index) of the slot feeding the active nozzle, as in the Active tray attributes."""
+        return self._active_slot()
+
     @property
     def active_tray(self):
-        if self.active_ams_index == 255:
-            if self.active_tray_index == 255:
-                return None
-            else:
-                return self._client._device.external_spool[0]
-        elif self.active_ams_index == 254:
-            if self.active_tray_index == 255:
-                return None
-            else:
-                return self._client._device.external_spool[1]
-        elif self.data[self.active_ams_index] is None:
-            return None
-        else:
-            return self.data[self.active_ams_index].tray[self.active_tray_index]
+        return self.extruder_tray(self._client._device.extruder.active_nozzle_index)
 
     def info_update(self, data) -> bool:
         old_data = f"{self.__dict__}"
@@ -3919,11 +4951,11 @@ class AMSList:
             name = module["name"]
             index = -1
             model = ""
-            if name == "n10a" or name.startswith("n10a/"):
-                model = "AMS 3H"
-                try:
-                    index = int(module["id"] if "id" in module else name.split("/", 1)[1])
-                except (KeyError, IndexError, TypeError, ValueError):
+            rack_ams_model = RACK_AMS_MODULES.get(name.partition("/")[0])
+            if rack_ams_model is not None:
+                model = rack_ams_model
+                index = self._rack_ams_module_index(module, model)
+                if index is None:
                     continue
             elif name.startswith("ams/"):
                 model = "AMS"
@@ -3940,8 +4972,9 @@ class AMSList:
             
             if index != -1:
                 # Sometimes we get incomplete version data. We have to skip if that occurs since the serial number is
-                # required as part of the home assistant device identity.
-                if not module['sn'] == '':
+                # required as part of the home assistant device identity. An AMS the printer cannot currently identify
+                # reports the placeholder "N/A"; it is not a serial, and several units can report it at once.
+                if module.get('sn', '') not in AMS_PLACEHOLDER_SERIALS:
                     # May get data before info so create entries if necessary
                     if index not in self.data:
                         data_changed = True
@@ -3949,9 +4982,8 @@ class AMSList:
                     if self.data[index].model != model:
                         data_changed = True
                         self.data[index].model = model
-                    if model == "AMS 3H":
-                        while len(self.data[index].tray) < 9:
-                            self.data[index].tray.append(AMSTray(self._client))
+                    if rack_ams_model is not None:
+                        self.data[index].set_slot_count(self._client, RACK_AMS_SLOT_COUNT[model])
                     if self.data[index].serial != module['sn']:
                         data_changed = True
                         self.data[index].serial = module['sn']
@@ -4036,11 +5068,17 @@ class AMSList:
             for entry in extruder_data:
                 if entry.get("id") in (0, 1):
                     if "snow" in entry:
-                        tray_now = entry["snow"]
-                        self._nozzle_ams_index[entry["id"]] = tray_now >> 8
-                        self._nozzle_tray_index[entry["id"]] = tray_now & 0xFF
+                        ams_index, tray_index = extruder_slot(entry["snow"])
+                        self._nozzle_ams_index[entry["id"]] = ams_index
+                        self._nozzle_tray_index[entry["id"]] = tray_index
                     if "star" in entry:
-                        self._nozzle_target_ams_index[entry["id"]] = entry["star"] >> 8
+                        self._nozzle_target_ams_index[entry["id"]], _ = extruder_slot(entry["star"])
+                    if "info" in entry:
+                        # Bit 1 is the filament sensor of this extruder.
+                        self._nozzle_has_filament[entry["id"]] = bool(
+                            entry["info"] & 0x2
+                        )
+                        self._extruder_info_reported = True
         else:
             tray_tar = ams_data.get('tray_tar')
             if tray_tar is not None:
@@ -4072,6 +5110,11 @@ class AMSList:
                     # Otherwise we need to shift the index down by 2 to get the correct AMS index
                     self._nozzle_ams_index[0] = tray_now >> 2
                     self._nozzle_tray_index[0] = tray_now & 0x3
+
+        # Printers that don't report per-extruder info have a single extruder
+        # whose filament sensor is hw_switch_state.
+        if not self._extruder_info_reported and data.get("hw_switch_state") is not None:
+            self._nozzle_has_filament[0] = data["hw_switch_state"] != 0
 
         # Newer AMS payloads and incremental updates may omit legacy fields.
         # Keep existing values when a field is absent/invalid; zone measurements
@@ -4108,12 +5151,18 @@ class AMSList:
                         continue
                     previous = instance.zones.setdefault(zone_id, {})
                     previous.update(zone)
-                if ams.get("zone_info") and any(
+                info = _parse_ams_info(ams.get("info"))
+                if info is not None:
+                    instance.reported_model = RACK_AMS_TYPES.get(info & 0xF)
+                rack_slots = RACK_AMS_SLOT_COUNT.get(instance.reported_model)
+                if rack_slots is not None:
+                    instance.set_slot_count(self._client, rack_slots)
+                elif instance.model not in RACK_AMS_SLOT_COUNT and ams.get("zone_info") and any(
                     isinstance(t, dict) and optional_number(t, "id", int) in range(4, 9)
                     for t in ams.get("tray") or []
                 ):
-                    while len(instance.tray) < 9:
-                        instance.tray.append(AMSTray(self._client))
+                    # A rack AMS of unknown type: make room for the larger one
+                    instance.set_slot_count(self._client, RACK_AMS_SLOT_COUNT["AMS 3H"])
 
                 for key, attribute, converter, minimum, maximum in (
                     ("humidity", "humidity_index", int, 1, 5),
@@ -4122,7 +5171,8 @@ class AMSList:
                     ("dry_time", "remaining_drying_time", int, 0, math.inf),
                 ):
                     value = optional_number(ams, key, converter)
-                    if value is not None and minimum <= value <= maximum:
+                    if (value is not None and minimum <= value <= maximum
+                            and instance.accept_reading(attribute, value)):
                         setattr(instance, attribute, value)
 
                 dry_setting = ams.get("dry_setting")
@@ -4138,14 +5188,8 @@ class AMSList:
                     if isinstance(filament, str):
                         instance.drying_filament = filament
 
-                if ams.get("info") is not None:
-                    try:
-                        info = ams["info"]
-                        info = int(info, 16) if isinstance(info, str) else int(info)
-                    except (TypeError, ValueError, OverflowError):
-                        LOGGER.debug("Ignoring invalid AMS nozzle info: %r", ams["info"])
-                    else:
-                        instance.connected_nozzle = AMS_CONNECTED_NOZZLES.get((info >> 8) & 0xF)
+                if info is not None:
+                    instance.connected_nozzle = AMS_CONNECTED_NOZZLES.get((info >> 8) & 0xF)
 
                 for tray in ams.get("tray") or []:
                     if not isinstance(tray, dict):
@@ -4154,11 +5198,19 @@ class AMSList:
                     if tray_id is None or not 0 <= tray_id < len(instance.tray):
                         LOGGER.debug("Ignoring unsupported AMS tray id: %r", tray.get("id"))
                         continue
+                    reported_state = optional_number(tray, "state", int)
+                    if reported_state is not None:
+                        self._reported_tray_states = {**self._reported_tray_states,
+                                                      (index, tray_id): reported_state}
                     instance.tray[tray_id].print_update(tray)
 
             # tray_exist_bits: hex bitmask of slots that physically hold a spool,
             # bit (ams_index * 4 + tray_index) for 4-slot AMS units. Reported even
             # by firmware (e.g. P1S) that never sends the per-tray `state` field.
+            # Other units are skipped and keep `exists` unknown: the AMS HT has its
+            # own id range, and the AMS 3H (id 32 on the H3C) puts its trays at bit 28
+            # rather than 32 * 4, a layout seen on only one printer so far. Bambu Studio
+            # has the AMS 3P's at bit 37.
             exist_bits = ams_data.get("tray_exist_bits")
             if exist_bits is not None:
                 try:
@@ -4167,10 +5219,12 @@ class AMSList:
                     bits = None
                 if bits is not None:
                     for ams_index, ams_instance in self.data.items():
-                        if ams_index >= 128:
+                        if ams_index >= 128 or len(ams_instance.tray) != 4:
                             continue
                         for tray_id, ams_tray in enumerate(ams_instance.tray):
                             ams_tray.exists = bool((bits >> (ams_index * 4 + tray_id)) & 1)
+
+        self._apply_virtual_slots(data.get("vir_slot"))
 
         if data.get("ams_status") is not None:
             self._ams_status = int(data["ams_status"])
@@ -4195,6 +5249,87 @@ class AMSList:
         data_changed = (old_data != f"{self.__dict__}")
         return data_changed
 
+    def select_default_k_value(
+        self, ams_index: int, tray_index: int, filament_id: str
+    ) -> bool:
+        """Select the filament's default pressure advance (K) value for a slot.
+
+        Bambu Studio sends this after every filament change. Without it the printer keeps
+        the K value of the filament that was in the slot before (#2055). Pass ams_index 255
+        for the main external spool, 254 for the deputy one on dual nozzle printers.
+        """
+        from .commands import EXTRUSION_CALI_SEL_TEMPLATE
+
+        if ams_index in EXTERNAL_SPOOL_AMS_IDS:
+            # Studio uses the virtual slot id as both ams and tray id here, unlike
+            # ams_filament_setting's hardcoded tray_id 254.
+            ams_id, slot_id, tray_id = ams_index, 0, ams_index
+        elif ams_index >= AMS_HT_FIRST_ID:
+            # AMS HT has one slot and Studio uses the AMS id as its tray id.
+            ams_id, slot_id, tray_id = ams_index, tray_index, ams_index
+        else:
+            ams_id, slot_id, tray_id = ams_index, tray_index, ams_index * 4 + tray_index
+
+        diameter = (
+            self._client._device.info.active_nozzle_diameter or DEFAULT_NOZZLE_DIAMETER
+        )
+
+        command = copy.deepcopy(EXTRUSION_CALI_SEL_TEMPLATE)
+        command["print"]["ams_id"] = ams_id
+        command["print"]["slot_id"] = slot_id
+        command["print"]["tray_id"] = tray_id
+        command["print"]["filament_id"] = filament_id
+        command["print"]["nozzle_diameter"] = f"{diameter:.1f}"
+        return self._client.publish(command)
+
+    def _store_virtual_slots(self, vir_slots) -> None:
+        """Remember the latest payload of each rack AMS virtual slot; deltas merge into it."""
+        if not isinstance(vir_slots, list):
+            return
+        for entry in vir_slots:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                slot_id = int(entry.get("id"))
+            except (TypeError, ValueError):
+                continue
+            if slot_id not in RACK_AMS_VIRTUAL_SLOT_IDS:
+                continue
+            # A bare id/state entry means the slot was emptied, so stale filament fields must go.
+            metadata_only = set(entry.keys()).issubset({"id", "state"})
+            previous = {} if metadata_only else self._virtual_slots.get(slot_id, {})
+            self._virtual_slots = {**self._virtual_slots, slot_id: {**previous, **entry}}
+
+    def _apply_virtual_slots(self, vir_slots) -> None:
+        """Show a spool reported as a virtual slot, such as 2.85 mm ones, on its rack AMS tray (#2253).
+
+        The AMS reports that tray as empty, so the virtual slot is re-applied after every AMS
+        update. A spool the AMS itself reports in the tray takes precedence.
+        """
+        self._store_virtual_slots(vir_slots)
+        rack_ams_index = self._rack_ams_index()
+        if rack_ams_index is None:
+            return
+        trays = self.data[rack_ams_index].tray
+        overlaid = set()
+        for slot_id, entry in self._virtual_slots.items():
+            tray_index = 255 - slot_id
+            if tray_index >= len(trays):
+                continue
+            reported_state = self._reported_tray_states.get((rack_ams_index, tray_index), 0)
+            if ams_tray_spool_loaded(reported_state):
+                continue
+            tray = trays[tray_index]
+            if _virtual_slot_loaded(entry):
+                tray.print_update({"state": RACK_AMS_VIRTUAL_SLOT_LOADED_STATE, **entry,
+                                   "id": str(tray_index)})
+                tray.exists = True
+                overlaid.add(tray_index)
+            elif tray_index in self._virtual_overlaid_trays:
+                # Back to what the AMS reports for the tray, which is empty.
+                tray.print_update({"id": str(tray_index), "state": reported_state})
+        self._virtual_overlaid_trays = frozenset(overlaid)
+
 @dataclass
 class AMSTray:
     """Return all AMS tray related info"""
@@ -4213,6 +5348,7 @@ class AMSTray:
     tray_uuid: str
     tray_weight: int
     _active: bool
+    tray_id_name: str
     cols: list
     ctype: int
     filament_diameter: float | None
@@ -4244,6 +5380,7 @@ class AMSTray:
         self.tray_uuid = ""
         self.tray_weight = 0
         self._active = False
+        self.tray_id_name = ""
         self.cols = []
         self.ctype = 0
         self.dry_temp = 0
@@ -4256,6 +5393,13 @@ class AMSTray:
     def unknown(self) -> bool:
         """True when a spool is loaded but vendor/material/colour are not assigned."""
         return not self.empty and self.name == UNKNOWN_TRAY_LABEL
+
+    @property
+    def color_name(self) -> str | None:
+        """Bambu Lab's name for the filament color, None when it has none."""
+        # cols is not part of every update, so it may belong to an earlier color.
+        colors = self.cols if self.color in self.cols else [self.color]
+        return get_filament_color_name(self.idx, colors, self.tray_id_name)
 
     @property
     def remain(self) -> int:
@@ -4288,6 +5432,7 @@ class AMSTray:
         self.tray_uuid = ""
         self.k = 0
         self.tray_weight = 0
+        self.tray_id_name = ""
         self.cols = []
         self.ctype = 0
         self.dry_temp = 0
@@ -4322,6 +5467,9 @@ class AMSTray:
             self.idx = data.get('tray_info_idx', self.idx)
             self.type = data.get('tray_type', self.type)
             self.sub_brands = data.get('tray_sub_brands', self.sub_brands)
+            if data.get('tray_color', self.color) != self.color:
+                # The tag code belongs to the previous color.
+                self.tray_id_name = ""
             self.color = data.get('tray_color', self.color)
             self.nozzle_temp_min = data.get('nozzle_temp_min', self.nozzle_temp_min)
             self.nozzle_temp_max = data.get('nozzle_temp_max', self.nozzle_temp_max)
@@ -4330,6 +5478,7 @@ class AMSTray:
             self.tray_uuid = data.get('tray_uuid', self.tray_uuid)
             self.k = data.get('k', self.k)
             self.tray_weight = data.get('tray_weight', self.tray_weight)
+            self.tray_id_name = data.get('tray_id_name', self.tray_id_name)
             self.cols = data.get('cols', self.cols)
             self.ctype = data.get('ctype', self.ctype)
             self.dry_temp = data.get('drying_temp', data.get('tray_temp', self.dry_temp))
@@ -4415,15 +5564,27 @@ class ExternalSpool(AMSTray):
         self._physically_empty = bool(value)
 
     @property
+    def in_extruder(self) -> bool:
+        """True when an extruder holds filament fed straight from this spool.
+
+        The holder has no sensor of its own and `empty` only says whether a filament
+        is assigned to it, so this is the only sign that a spool is really there.
+        """
+        device = self._client._device
+        if device.supports_feature(Features.AMS):
+            return device.ams.is_slot_loaded(255 - self._index, 0)
+        # Without an AMS the external spool is the only source of its extruder.
+        return device.ams.extruder_has_filament(self._index)
+
+    @property
     def active(self) -> bool:
-        if self._client._device.supports_feature(Features.AMS):
-            active_ams_index = self._client._device.ams.active_ams_index
-            active_tray_index = self._client._device.ams.active_tray_index
-            if active_ams_index == (255 - self._index) and active_tray_index == 0:
-                return True
-        else:
+        device = self._client._device
+        # Dual-nozzle printers (H2D, X2D, ...) report the tray feeding each nozzle even
+        # without an AMS, so the spool on the idle nozzle isn't active (#2181).
+        if not (device.supports_feature(Features.AMS) or device.supports_feature(Features.DUAL_NOZZLES)):
+            # Single nozzle and no AMS: this is the only filament source.
             return True
-        return False
+        return device.ams.active_ams_index == (255 - self._index) and device.ams.active_tray_index == 0
 
     @property
     def remain(self) -> int:
@@ -4448,6 +5609,7 @@ class ExternalSpool(AMSTray):
         self.tray_uuid = ""
         self.k = 0
         self.tray_weight = 0
+        self.tray_id_name = ""
         self.cols = []
         self.ctype = 0
         self.dry_temp = 0
@@ -4610,8 +5772,11 @@ class StageAction:
         self._id = int((data.get("stage") or {}).get("_id", self._id))
         # Old way it's presented
         self._id = int(data.get("stg_cur", self._id))
-        if (self._print_type == "idle") and (self._id == 0):
+        is_running = self._gcode_state == "RUNNING"
+        if (self._print_type == "idle") and (self._id == 0) and not is_running:
             # On boot the printer reports stg_cur == 0 incorrectly instead of 255. Attempt to correct for this.
+            # A running print can also report print_type idle (seen on a P1S after a reconnect), where 0 is
+            # the real printing stage, so leave it alone then.
             self._id = 255
         if self._gcode_state == "FAILED":
             # After a cancelled print the printer keeps reporting the stage it was in. Nothing is running.
@@ -4669,7 +5834,7 @@ class HMSList:
         self._hms_list = []
         self._device_type = None
         self._user_language = None
-        
+
     def print_update(self, data) -> bool:
         # Example payload:
         # "hms": [
@@ -4705,6 +5870,9 @@ class HMSList:
                 attr=attr,
                 code=code
                 )
+            if hms_notif.hms_code in HMS_STATUS_CODES:
+                LOGGER.debug("Skipping HMS notification with code %s (not an error).", hms_notif.hms_code)
+                continue
             if not hms_notif.hms_error:
                 LOGGER.debug("Skipping HMS notification with code %s (no text).", hms_notif.hms_code)
                 continue  # skip invalid entries
@@ -4858,9 +6026,11 @@ class CoverImage:
 
     def set_image(self, bytes):
         self._bytes = bytes
-        self._image_last_updated = datetime.now()
+        # With no image the entity goes unavailable, so cards hide the cover instead of
+        # showing a broken image until the page is reloaded.
+        self._image_last_updated = datetime.now() if bytes else None
         self._client.callback("event_printer_cover_image_update")
-    
+
     def get_image(self) -> bytearray:
         return self._bytes
 
@@ -4972,7 +6142,7 @@ class HomeFlag:
 
     @property
     def sdcard_status(self) -> str:
-        if self._device_type == Printers.H3C:
+        if self._device_type in SWAPTEK_TOOL_COUNT:
             # The legacy SD-card flag is not a USB/internal-storage health check.
             return "not_applicable"
         if (self._value & Home_Flag_Values.SD_CARD_ABNORMAL) != 0:
@@ -5046,9 +6216,11 @@ class PrintFun:
     _encryption_enabled: bool
     _fired_encryption_enabled_event: bool
     _flag3_authorization_control: bool
+    _fun2_value: str
 
     def __init__(self, client):
         self._value = ""
+        self._fun2_value = ""
         self._client = client
         self._encryption_enabled = False
         self._int_value: int = 0
@@ -5059,6 +6231,11 @@ class PrintFun:
         old_data = f"{self.__dict__}"
         self._value = data.get("fun", str(self._value))
         self._int_value = int(self._value, 16) if self._value else 0
+
+        # "fun2" is only present in full status frames, so keep the last value.
+        fun2 = data.get("fun2")
+        if isinstance(fun2, str):
+            self._fun2_value = fun2
 
         # Some firmware reports an empty "fun" and signals the newer authorization
         # control system through bit 16 of "flag3" instead. "flag3" is only present
@@ -5088,7 +6265,24 @@ class PrintFun:
     @property
     def mqtt_signature_required(self) -> bool:
         return self._encryption_enabled
-    
+
+    @property
+    def remote_drying_supported(self) -> bool:
+        """Whether the firmware accepts AMS drying commands over the network.
+
+        Printers that don't report "fun2" (A1, P1 series) acknowledge the command
+        with "success" but never start drying.
+        """
+        from .const import Print_Fun2_Values
+
+        try:
+            fun2 = int(
+                self._fun2_value.strip().removeprefix("0x").removeprefix("0X"), 16
+            )
+        except ValueError:
+            return False
+        return (fun2 & Print_Fun2_Values.REMOTE_DRYING) != 0
+
 
 @dataclass
 class FilamentInfo:
@@ -5122,9 +6316,11 @@ class FilamentInfo:
 class SlicerSettings:
     custom_filaments: dict = field(default_factory=dict)
 
-    def __init__(self, client):
+    def __init__(self, client, startup_delay: float = 0):
         self._client = client
         self.custom_filaments = {}
+        self._startup_delay = max(0, startup_delay)
+        self._startup_delay_pending = True
 
     @property
     def filaments(self):
@@ -5133,6 +6329,9 @@ class SlicerSettings:
     def _load_custom_filaments(self, slicer_settings: dict):
         filaments = slicer_settings.get("filament")
         if filaments is not None:
+            # Build the new set aside and swap it in whole, so readers on other threads
+            # never see it empty or half loaded.
+            custom_filaments = {}
             private_filaments = filaments.get("private", {})
             for filament in private_filaments:
                 if filament.get("filament_id", "") != "":
@@ -5140,7 +6339,7 @@ class SlicerSettings:
                     if " @" in name:
                         name = name[:name.index(" @")]
                     id = filament["filament_id"]
-                    self.custom_filaments[id] = FilamentInfo(
+                    custom_filaments[id] = FilamentInfo(
                         name=name,
                         filament_vendor=filament["filament_vendor"],
                         filament_type=filament["filament_type"],
@@ -5149,20 +6348,54 @@ class SlicerSettings:
                         nozzle_temperature_range_high=filament["nozzle_temperature"][1],
                         nozzle_temperature_range_low=filament["nozzle_temperature"][0]
                     )
-            LOGGER.debug(f"Got {len(self.custom_filaments)} custom filaments.")
+            self.custom_filaments = custom_filaments
+            LOGGER.debug(f"Got {len(custom_filaments)} custom filaments.")
         else:
             LOGGER.debug(f"Received no filament data: {filaments}")
 
+    # Slicer settings are account-level, so every printer on one account requests them
+    # within seconds of a restart and the cloud answers some with 429. Spread the
+    # initial requests out and retry transient failures with backoff and jitter (#2304).
+    MAX_ATTEMPTS = 5
+    RETRY_DELAY_S = (30, 60)
+
     def update(self):
-        self.custom_filaments = {}
-        if self._client.bambu_cloud.auth_token != "":
-            LOGGER.debug(f"Loading slicer settings for {self._client._device.info.device_type} / {self._client._serial}")
-            slicer_settings = self._client.bambu_cloud.get_slicer_settings()
-            if slicer_settings is None:
-                LOGGER.debug(f"Failed to get slicer settings for {self._client._device.info.device_type} / {self._client._serial}")
+        """Load slicer settings. Runs on its own thread, so sleeping here is safe.
+
+        This runs on every printer reconnect, so the filaments already loaded are kept
+        until a fetch succeeds (#2338)."""
+        if self._client.bambu_cloud.auth_token == "":
+            self.custom_filaments = {}
+            return
+
+        printer = f"{self._client._device.info.device_type} / {self._client._serial}"
+        LOGGER.debug(f"Loading slicer settings for {printer}")
+        if self._startup_delay_pending:
+            self._startup_delay_pending = False
+            if self._startup_delay:
+                time.sleep(self._startup_delay)
+
+        for attempt in range(1, self.MAX_ATTEMPTS + 1):
+            try:
+                slicer_settings = self._client.bambu_cloud.get_slicer_settings()
+            except CloudAuthError as e:
+                LOGGER.debug(f"Bambu Cloud rejected the token loading slicer settings for {printer}: {e}")
                 self._client.callback("event_printer_bambu_authentication_failed")
-            else:
+                return
+
+            if slicer_settings is not None:
                 self._load_custom_filaments(slicer_settings)
+                self._client.callback("event_printer_bambu_authentication_succeeded")
+                return
+
+            if attempt < self.MAX_ATTEMPTS:
+                delay = random.uniform(*self.RETRY_DELAY_S) * attempt
+                LOGGER.debug(f"Slicer settings fetch for {printer} failed (attempt {attempt}), retrying in {delay:.0f}s")
+                time.sleep(delay)
+
+        LOGGER.warning(f"Could not load slicer settings for {printer} after {self.MAX_ATTEMPTS} attempts "
+                       "(transient Bambu Cloud error, not an authentication failure). Custom filaments "
+                       "will not be refreshed until the printer reconnects.")
 
 
 class FilamentInventory:
@@ -5174,6 +6407,7 @@ class FilamentInventory:
         self.groups: list[dict] = []
         self.total_spool_count: int = 0
         self.total_remaining_g: int = 0
+        self.raw_data: dict | None = None
 
     @staticmethod
     def _str(hit: dict, key: str) -> str:
@@ -5223,6 +6457,7 @@ class FilamentInventory:
 
     def update(self, payload: dict | None) -> None:
         """Replace inventory from a raw cloud payload (or None on fetch failure)."""
+        self.raw_data = payload
         hits = (payload or {}).get("hits", []) or []
 
         # Skip any non-dict entry defensively (e.g. a null in the hits array).
@@ -5280,7 +6515,56 @@ class ExtruderTool:
                 self.state = None
         
         return (old_data != f"{self.__dict__}")
-    
+
+
+# 2D.cur_stage.state value once a laser/cutter job has finished or been cancelled.
+PROCESSING_2D_STAGE_IDLE = 0
+
+
+class Processing2D:
+    """Laser and cutter (2D) job details from the '2D' block (H2D Laser Edition)."""
+
+    def __init__(self, client):
+        self._client = client
+        self.material: str | None = None
+        self._steps: list = []
+        self._stage: dict = {}
+
+    def print_update(self, data) -> bool:
+        two_d = data.get("2D")
+        if not isinstance(two_d, dict):
+            return False
+        old_data = (self.material, self.check_in_required, self.check_in_remaining)
+
+        material = two_d.get("material")
+        if isinstance(material, dict) and "tar_name" in material:
+            self.material = material.get("tar_name") or None
+        steps = two_d.get("bs", {}).get("bi")
+        if isinstance(steps, list):
+            self._steps = steps
+        stage = two_d.get("cur_stage")
+        if isinstance(stage, dict):
+            self._stage = {**self._stage, **stage}
+
+        return old_data != (self.material, self.check_in_required, self.check_in_remaining)
+
+    @property
+    def check_in_required(self) -> bool:
+        """True while the active step needs periodic check-ins (flammable material)."""
+        if self._stage.get("state", PROCESSING_2D_STAGE_IDLE) == PROCESSING_2D_STAGE_IDLE:
+            return False
+        idx = self._stage.get("idx")
+        step = next((s for s in self._steps if isinstance(s, dict) and s.get("idx") == idx), None)
+        return bool(step and step.get("clock_in"))
+
+    @property
+    def check_in_remaining(self) -> int | None:
+        """Seconds left before the printer pauses for a missed check-in."""
+        if not self.check_in_required:
+            return None
+        return self._stage.get("clock_in_time")
+
+
 class Extruder:
     _active_nozzle_index: int
     _active_nozzle: str | None

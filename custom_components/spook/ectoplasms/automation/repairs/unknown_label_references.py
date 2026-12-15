@@ -8,8 +8,11 @@ from typing import TYPE_CHECKING
 from homeassistant.components import automation
 from homeassistant.helpers import label_registry as lr
 
-from ....entity_filtering import async_filter_known_label_ids, async_get_all_label_ids
-from ....reference_extraction import (
+from ....references.entity_filtering import (
+    async_filter_known_label_ids,
+    async_get_all_label_ids,
+)
+from ....references.extraction import (
     async_raw_config_references,
     core_references,
     only_in_disabled_steps,
@@ -26,9 +29,9 @@ class SpookRepair(AbstractSpookAutomationReferencesRepair):
     domain = automation.DOMAIN
     repair = "automation_unknown_label_references"
     inspect_events = {
+        automation.EVENT_AUTOMATION_RELOADED,
         lr.EVENT_LABEL_REGISTRY_UPDATED,
     }
-    inspect_on_reload = True
 
     unavailable_entity_class = automation.UnavailableAutomationEntity
     entity_label = "automation"

@@ -8,8 +8,8 @@ from homeassistant.components import automation
 from homeassistant.const import EVENT_COMPONENT_LOADED
 from homeassistant.helpers import condition as condition_helper
 
-from ....platform_validation import async_filter_unknown_condition_keys
-from ....reference_extraction import extract_platform_keys_from_config
+from ....references.extraction import extract_platform_keys_from_config
+from ....references.platform_validation import async_filter_unknown_condition_keys
 from . import AbstractSpookAutomationReferencesRepair
 
 if TYPE_CHECKING:
@@ -32,7 +32,6 @@ class SpookRepair(AbstractSpookAutomationReferencesRepair):
         automation.EVENT_AUTOMATION_RELOADED,
         EVENT_COMPONENT_LOADED,
     }
-    inspect_on_reload = True
 
     entity_label = "automation"
     reference_label = "conditions"

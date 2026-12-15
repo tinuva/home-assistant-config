@@ -8,8 +8,8 @@ from homeassistant.auth import EVENT_USER_ADDED, EVENT_USER_REMOVED
 from homeassistant.components import script
 from homeassistant.const import EVENT_COMPONENT_LOADED
 
+from ....references.users import async_get_user_ids, extract_user_ids_from_config
 from ....repairs import AbstractSpookEntityComponentUnknownReferencesRepair
-from ....user_references import async_get_user_ids, extract_user_ids_from_config
 
 if TYPE_CHECKING:
     from typing import Any
@@ -31,7 +31,7 @@ class SpookRepair(AbstractSpookEntityComponentUnknownReferencesRepair):
         EVENT_USER_ADDED,
         EVENT_USER_REMOVED,
     }
-    inspect_on_reload = True
+    inspect_on_entity_added_or_removed = "script"
 
     unavailable_entity_class = script.UnavailableScriptEntity
     entity_label = "script"

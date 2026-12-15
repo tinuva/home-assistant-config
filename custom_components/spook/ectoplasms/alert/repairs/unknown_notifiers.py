@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from homeassistant.components.alert.const import DOMAIN
 from homeassistant.components.notify import DOMAIN as NOTIFY_DOMAIN
 from homeassistant.const import (
@@ -36,16 +38,25 @@ class SpookRepair(AbstractSpookRepair):
         EVENT_SERVICE_REGISTERED,
         EVENT_SERVICE_REMOVED,
     }
-    inspect_on_reload = True
     automatically_clean_up_issues = True
+    # Kept out by Spook's own list, by the alert's entity ID. Never by its
+    # label: Home Assistant gives an alert no unique ID, so it has no
+    # registry entry to carry one. For the same reason no device, area or
+    # floor reaches it.
+    excluded_by_label = "entity"
+    excluded_by = ("entity",)
+
+    # A configuration that could not be read is read again on the next look,
+    # and nothing about a broken file says when that is. Once a day, so it
+    # is not left to whatever happens to come along. Cheap, as a read that
+    # worked is kept for the rest of the run.
+    inspect_interval = timedelta(days=1)
 
     async def async_inspect(self) -> None:
         """Trigger an inspection."""
         LOGGER.debug("Spook is inspecting: %s", self.repair)
 
         for alert in await async_get_alert_configurations(self.hass):
-            self.possible_issue_ids.add(alert.entity_id)
-
             # A notifier is the name of a legacy notify action, so `my_phone`
             # in the configuration means the `notify.my_phone` action.
             unknown = sorted(

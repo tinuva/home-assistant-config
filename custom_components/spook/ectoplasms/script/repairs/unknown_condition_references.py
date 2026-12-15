@@ -8,8 +8,8 @@ from homeassistant.components import script
 from homeassistant.const import EVENT_COMPONENT_LOADED
 from homeassistant.helpers import condition as condition_helper
 
-from ....platform_validation import async_filter_unknown_condition_keys
-from ....reference_extraction import extract_platform_keys_from_config
+from ....references.extraction import extract_platform_keys_from_config
+from ....references.platform_validation import async_filter_unknown_condition_keys
 from ....repairs import AbstractSpookEntityComponentUnknownReferencesRepair
 
 if TYPE_CHECKING:
@@ -29,7 +29,7 @@ class SpookRepair(AbstractSpookEntityComponentUnknownReferencesRepair):
     domain = script.DOMAIN
     repair = "script_unknown_condition_references"
     inspect_events = {EVENT_COMPONENT_LOADED}
-    inspect_on_reload = True
+    inspect_on_entity_added_or_removed = "script"
 
     entity_label = "script"
     reference_label = "conditions"

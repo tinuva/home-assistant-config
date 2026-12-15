@@ -11,7 +11,7 @@ from homeassistant.const import (
     EVENT_SERVICE_REMOVED,
 )
 
-from ....action_extraction import (
+from ....references.action_extraction import (
     ConfigEntryFields,
     async_get_config_entry_fields,
     unknown_config_entries,
@@ -37,7 +37,6 @@ class SpookRepair(AbstractSpookAutomationReferencesRepair):
         EVENT_SERVICE_REMOVED,
     }
     inspect_config_entry_changed = True
-    inspect_on_reload = True
 
     unavailable_entity_class = automation.UnavailableAutomationEntity
     entity_label = "automation"
