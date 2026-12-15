@@ -24,6 +24,11 @@ timer:
     name: Geyser(F) Timer
     duration: "02:00:00"
     restore: true
+  # Holiday mode: blocks solar restarts after the guard turned a geyser off
+  geyser_holiday_cooldown:
+    name: Geyser holiday cooldown
+    duration: "00:45:00"
+    restore: true
 
 template:
   - sensor:
@@ -37,6 +42,28 @@ template:
           {% elif average_temp_int >= 18 and average_temp_int < 20 %}150
           {% elif average_temp_int >= 12 and average_temp_int < 18 %}150
           {% else %}180{% endif -%}
+
+      # Solar power left over for the geysers: the higher of 10-min average PV
+      # and the Solcast forecast for now, minus 10-min average essentials
+      # (back-up) load. The forecast covers the case where the battery is full
+      # and the inverter throttles the panels down to the load. Falls back to
+      # actual PV if Solcast is unavailable. The geysers are on the
+      # non-essentials side, so their own draw is not subtracted.
+      # Used in holiday mode.
+      - unique_id: geyser_solar_surplus
+        default_entity_id: sensor.geyser_solar_surplus
+        name: Geyser solar surplus
+        unit_of_measurement: W
+        device_class: power
+        icon: mdi:solar-power
+        availability: >-
+          {{ has_value('sensor.goodwe_average_solar_generation_10min')
+             and has_value('sensor.goodwe_average_back_up_use_10min') }}
+        state: >-
+          {% set actual = states('sensor.goodwe_average_solar_generation_10min') | float(0) %}
+          {% set forecast = states('sensor.solcast_pv_forecast_power_now') | float(0) %}
+          {{ ([actual, forecast] | max
+              - states('sensor.goodwe_average_back_up_use_10min') | float(0)) | round(0) }}
 
 script:
   ######################################################################
@@ -154,6 +181,11 @@ automation:
         below: "100"
         for:
           seconds: 60
+      # Holiday mode: retry when there is enough solar surplus
+      - platform: template
+        value_template: "{{ is_state('input_boolean.holiday', 'on') and is_state('timer.geyser_holiday_cooldown', 'idle') and states('sensor.geyser_solar_surplus') | float(0) > 2600 }}"
+        for:
+          minutes: 10
     condition:
       - condition: not
         conditions:
@@ -211,6 +243,21 @@ automation:
                         state: "idle"
                         for:
                           minutes: 75
+              # Holiday mode: only on solar surplus (main geyser draws ~2.6 kW)
+              # and not within the cooldown after the holiday guard stopped it
+              - condition: or
+                conditions:
+                  - condition: state
+                    entity_id: input_boolean.holiday
+                    state: "off"
+                  - condition: and
+                    conditions:
+                      - condition: numeric_state
+                        entity_id: sensor.geyser_solar_surplus
+                        above: 2600
+                      - condition: state
+                        entity_id: timer.geyser_holiday_cooldown
+                        state: "idle"
             sequence:
               - service: script.geyser_on_mainbedroom
               - alias: "Log action taken"
@@ -232,6 +279,21 @@ automation:
                   hours: 6
               - condition: template
                 value_template: "{{ ('15:00' <= states('sensor.time') < '18:05') }}"
+              # Holiday mode: only on solar surplus (main geyser draws ~2.6 kW)
+              # and not within the cooldown after the holiday guard stopped it
+              - condition: or
+                conditions:
+                  - condition: state
+                    entity_id: input_boolean.holiday
+                    state: "off"
+                  - condition: and
+                    conditions:
+                      - condition: numeric_state
+                        entity_id: sensor.geyser_solar_surplus
+                        above: 2600
+                      - condition: state
+                        entity_id: timer.geyser_holiday_cooldown
+                        state: "idle"
             sequence:
               - service: script.geyser_on_mainbedroom
               - alias: "Log action taken"
@@ -278,6 +340,10 @@ automation:
                 value_template: "{{ ('02:00' <= states('sensor.time') <= '06:00')  }}"
               - condition: template
                 value_template: "{{ trigger.platform != 'numeric_state' }}"
+              # Holiday mode: skip early morning runs (grid/battery power)
+              - condition: state
+                entity_id: input_boolean.holiday
+                state: "off"
             sequence:
               - service: script.geyser_on_mainbedroom
               - alias: "Log action taken"
@@ -303,6 +369,9 @@ automation:
               object: "Geyser - main bedroom"
               message: >
                 Not turning on main bedroom geyser because no conditions met
+                {% if is_state('input_boolean.holiday', 'on') %}
+                (Holiday mode: needs over 2600 W solar surplus and no cooldown, have {{ states('sensor.geyser_solar_surplus') }} W, cooldown {{ states('timer.geyser_holiday_cooldown') }})
+                {% endif %}
                 Trigger:
                 ```{{ trigger }}```
 
@@ -402,6 +471,12 @@ automation:
         entity_id: sensor.solcast_pv_forecast_power_now
         above: 2500
         id: pvforecast3
+      # Holiday mode: retry when there is enough solar surplus
+      - platform: template
+        value_template: "{{ is_state('input_boolean.holiday', 'on') and is_state('timer.geyser_holiday_cooldown', 'idle') and states('sensor.geyser_solar_surplus') | float(0) > 2200 }}"
+        for:
+          minutes: 5
+        id: holiday_solar
       - platform: template
         value_template: "{{ states('sensor.time') == (state_attr('input_datetime.front_geyser_on_time', 'timestamp') | int | timestamp_custom('%H:%M', False)) }}"
       # - platform: template
@@ -429,8 +504,25 @@ automation:
                     id: pvforecast2
                   - condition: trigger
                     id: pvforecast3
+                  - condition: trigger
+                    id: holiday_solar
               - condition: template
                 value_template: "{{ states('sensor.time') <= (state_attr('input_datetime.front_geyser_on_time', 'timestamp') | int | timestamp_custom('%H:%M', False)) }}"
+              # Holiday mode: only on solar surplus (front geyser draws ~2.0 kW)
+              # and not within the cooldown after the holiday guard stopped it
+              - condition: or
+                conditions:
+                  - condition: state
+                    entity_id: input_boolean.holiday
+                    state: "off"
+                  - condition: and
+                    conditions:
+                      - condition: numeric_state
+                        entity_id: sensor.geyser_solar_surplus
+                        above: 2200
+                      - condition: state
+                        entity_id: timer.geyser_holiday_cooldown
+                        state: "idle"
             sequence:
               - service: script.geyser_on_front
           # Turn on between 11am and 2pm for sun times
@@ -440,6 +532,21 @@ automation:
               #   state: 'idle'
               - condition: template
                 value_template: "{{ ('10:30' <= states('sensor.time') <= '14:00') }}"
+              # Holiday mode: only on solar surplus (front geyser draws ~2.0 kW)
+              # and not within the cooldown after the holiday guard stopped it
+              - condition: or
+                conditions:
+                  - condition: state
+                    entity_id: input_boolean.holiday
+                    state: "off"
+                  - condition: and
+                    conditions:
+                      - condition: numeric_state
+                        entity_id: sensor.geyser_solar_surplus
+                        above: 2200
+                      - condition: state
+                        entity_id: timer.geyser_holiday_cooldown
+                        state: "idle"
             sequence:
               - service: script.geyser_on_front
           # Turn on early AM and late PM only if haven't been on in previous 6 hours
@@ -476,6 +583,10 @@ automation:
                 value_template: "{{ ('02:00' <= states('sensor.time') <= '06:00')  }}"
               - condition: template
                 value_template: "{{ trigger.platform != 'numeric_state' }}"
+              # Holiday mode: skip early morning runs (grid/battery power)
+              - condition: state
+                entity_id: input_boolean.holiday
+                state: "off"
             sequence:
               - service: script.geyser_on_front
         # No conditions met so log and do nothing
@@ -678,6 +789,10 @@ automation:
           - condition: state
             entity_id: input_boolean.guest
             state: "on"
+      # Holiday mode: skip the morning run
+      - condition: state
+        entity_id: input_boolean.holiday
+        state: "off"
     action:
       - choose:
           # If loadshedding is active or imminent (within ~1 hour)
@@ -775,3 +890,78 @@ automation:
               icon: ":warning:"
               object: "Front Geyser"
               message: "Front geyser morning schedule failed to run. Please check the automation."
+
+  # Holiday mode: geysers may only run on solar. If a geyser is heating and the
+  # house is pulling from the grid or battery (over 500 W combined) for 5 minutes,
+  # stop it and start the cooldown timer. The turn-on automations restart it when
+  # the solar surplus returns and the cooldown has finished.
+  - alias: "Geyser: Holiday mode stop when not on solar"
+    description: "In holiday mode, turn off a heating geyser that is running on grid or battery power"
+    mode: single
+    trigger:
+      - platform: template
+        value_template: >-
+          {% set heating = states('sensor.main_bathroom_geyser_energy_power') | float(0) > 100
+             or states('sensor.front_bathroom_geyser_energy_power') | float(0) > 100 %}
+          {% set deficit = states('sensor.energy_buy') | float(0)
+             + states('sensor.battery_discharge_power') | float(0) %}
+          {{ is_state('input_boolean.holiday', 'on') and heating and deficit > 500 }}
+        for:
+          minutes: 5
+    condition:
+      - condition: state
+        entity_id: input_boolean.holiday
+        state: "on"
+    action:
+      - alias: "Log action taken"
+        service: script.log
+        data:
+          icon: ":zap:"
+          object: "Geysers"
+          message: >
+            Holiday mode: turning off geysers, not enough solar.
+            Grid {{ states('sensor.energy_buy') }} W,
+            battery discharge {{ states('sensor.battery_discharge_power') }} W,
+            solar surplus {{ states('sensor.geyser_solar_surplus') }} W.
+            No solar restarts for 45 minutes.
+      - service: timer.start
+        target:
+          entity_id: timer.geyser_holiday_cooldown
+      # main geyser
+      - choose:
+          - conditions:
+              - condition: state
+                entity_id: switch.main_bathroom_geyser
+                state: "on"
+            sequence:
+              - if:
+                  - condition: state
+                    entity_id: timer.main_geyser
+                    state: "active"
+                then:
+                  - service: timer.finish
+                    target:
+                      entity_id: timer.main_geyser
+              - service: switch.turn_off
+                data:
+                  entity_id: switch.main_bathroom_geyser
+      # front geyser
+      - choose:
+          - conditions:
+              - condition: state
+                entity_id: switch.front_bathroom_geyser
+                state: "on"
+            sequence:
+              # "Turn off front geyser" switches it off when the timer finishes
+              - if:
+                  - condition: state
+                    entity_id: timer.front_geyser
+                    state: "active"
+                then:
+                  - service: timer.finish
+                    target:
+                      entity_id: timer.front_geyser
+                else:
+                  - service: script.switch_retry_off
+                    data:
+                      target: switch.front_bathroom_geyser
