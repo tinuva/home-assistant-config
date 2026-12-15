@@ -56,6 +56,7 @@ esphome config esphome/<device>.yaml
 - **[Common Patterns](docs/common-patterns.md)** - Templates for automations, sensors, helpers, notifications
 - **[Response Style](docs/response-style.md)** - Communication guidelines and example response formats
 - **[Troubleshooting](docs/troubleshooting.md)** - Common issues and solutions
+- **[Remote Workflow](docs/remote-workflow.md)** - Working from a workstation: sync with the server over SSH, push and validate changes, commit on the server, and query live state through the REST API (token in `~/.config/home-assistant/token`, never in the repo)
 
 ---
 

@@ -122,6 +122,14 @@ ip_bans.yaml
 known_devices.yaml
 secrets.yaml
 
+## Home Assistant API tokens. The real token lives outside the repo in
+## ~/.config/home-assistant/token; these catch copies dropped in the repo by mistake.
+.ha-token
+.ha_token
+*.token
+token
+.config/home-assistant/
+
 ## Others
 ._includes
 .homekit.state
