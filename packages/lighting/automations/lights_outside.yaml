@@ -97,15 +97,26 @@ automation:
             before: sunrise
             #before_offset: "-00:20:00"
     action:
+      # Holiday mode: leave the pool light out (see "Pool light off in holiday mode")
       - service: light.turn_on
-        entity_id:
-          - light.lights_while_awake
+        target:
+          entity_id: >-
+            {% set lights = state_attr('light.lights_while_awake', 'entity_id') | default([], true) | list %}
+            {% if is_state('input_boolean.holiday', 'on') %}
+              {% set lights = lights | reject('eq', 'light.swembad_lig_swembad_lig') | list %}
+            {% endif %}
+            {{ lights }}
       - condition: state
         entity_id: input_boolean.guest
         state: 'on'
       - service: light.turn_on
-        entity_id:
-          - light.lights_while_awake_with_guests
+        target:
+          entity_id: >-
+            {% set lights = state_attr('light.lights_while_awake_with_guests', 'entity_id') | default([], true) | list %}
+            {% if is_state('input_boolean.holiday', 'on') %}
+              {% set lights = lights | reject('eq', 'light.swembad_lig_swembad_lig') | list %}
+            {% endif %}
+            {{ lights }}
 
 
   ## While not awake
@@ -140,3 +151,27 @@ automation:
           - light.lights_while_awake
           - light.lights_while_awake_with_guests
           - light.swembad_lig_swembad_lig
+
+  ## Holiday mode: pool light never on
+  # Catches the Shelly button, the app and light.all_lights. Turning holiday
+  # mode on also switches the pool light off if it is already on.
+  - alias: "Pool light off in holiday mode"
+    mode: single
+    trigger:
+      - platform: state
+        entity_id: light.swembad_lig_swembad_lig
+        to: 'on'
+      - platform: state
+        entity_id: input_boolean.holiday
+        to: 'on'
+    condition:
+      - condition: state
+        entity_id: input_boolean.holiday
+        state: 'on'
+      - condition: state
+        entity_id: light.swembad_lig_swembad_lig
+        state: 'on'
+    action:
+      - service: light.turn_off
+        target:
+          entity_id: light.swembad_lig_swembad_lig
