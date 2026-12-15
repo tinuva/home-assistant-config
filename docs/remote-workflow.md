@@ -24,9 +24,11 @@ The server's working tree is the source of truth, and **commits are made on the
 server**:
 
 - HACS updates land on the server and are committed there by
-  `commit-hacs-updates.py`.
-- The `pre-commit` hook runs `ha core check`, which only exists on the server.
-- `.git` is owned by `tinuva`, so commit as that user, not root.
+  `commit-hacs-updates.py`, run inside the HA container (see
+  [Committing HACS updates](#committing-hacs-updates)).
+- The `pre-commit` hook runs `yamllint`, which is installed on the host but
+  not in the container.
+- `.git` is owned by `tinuva`, so commit your own changes as that user, not root.
 
 The local copy is a working copy for reading and editing. Sync it down before
 starting, and push edited files up before validating.
@@ -145,9 +147,51 @@ Pass `-n`: piping plain `ha core logs` over SSH prints nothing.
 ssh "$HA_HOST" "su tinuva -s /bin/bash -c 'cd $HA_DIR && git add packages/climate/example.yaml && git commit -m \"feat(climate): describe the change\"'"
 ```
 
-The `pre-commit` hook runs `yamllint` and `ha core check` again. Ask before
+The `pre-commit` hook runs `yamllint` again. Its `ha core check` step is
+commented out because of an upstream validator bug, so run that check yourself
+(step 4). Ask before
 pushing to GitHub (`git push`), since the repository is public. After
 committing, sync down again (step 1) so the local `.git` matches.
+
+## Committing HACS updates
+
+`commit-hacs-updates.py` makes one commit per updated frontend card or theme,
+one for `custom_components/`, and one for `.HA_VERSION`. Run it **inside the
+`homeassistant` container**, not on the host as `tinuva`:
+
+```bash
+# 1. Validate on the host first: the container has no yamllint, so the
+#    pre-commit hook skips it there
+ssh "$HA_HOST" "su tinuva -s /bin/bash -c 'cd $HA_DIR && yamllint .'"
+ssh "$HA_HOST" "ha core check"
+
+# 2. Run the script in the container
+ssh "$HA_HOST" "docker exec -w /config homeassistant python3 commit-hacs-updates.py"
+
+# 3. See what it left behind
+ssh "$HA_HOST" "su tinuva -s /bin/bash -c 'cd $HA_DIR && git status --short'"
+```
+
+Why the container:
+
+- HACS writes the `.gz` files under `www/community/` as `root` with mode
+  `0600`. `tinuva` can't read them, so `git add` fails on the host and the
+  frontend commits are skipped.
+- On the host, `tinuva`'s global gitignore (`~/.config/git/ignore`) ignores
+  `cover/`, which hides `custom_components/spook/ectoplasms/cover/`. The
+  container has no global gitignore, so the folder gets committed.
+
+Side effects and leftovers:
+
+- Commits made in the container leave root-owned files in `.git`, such as
+  `index`, `refs/heads/master` and new packs. The `.git` folders are mode 777,
+  so `tinuva` can still commit afterwards.
+- Each commit starts a background `git maintenance` repack. Wait for those
+  to finish (`pgrep -f 'git (maintenance|repack)'`) before pushing.
+- The script only picks up modified (` M`) and untracked (`??`) files.
+  Deleted files and paths outside `www/community/`, `themes/`,
+  `custom_components/` and `python_scripts/` stay uncommitted. Commit those
+  by hand as `tinuva`.
 
 ## Using the REST API
 
@@ -196,7 +240,8 @@ The token has the same rights as the user who created it, so treat every
 - The workstation's global gitignore may ignore `cover/`, which hides
   `custom_components/spook/ectoplasms/cover/` from `git status` locally. The
   files are there; it only matters when committing locally, which this workflow
-  avoids.
+  avoids. The same rule applies to `tinuva` on the server; see
+  [Committing HACS updates](#committing-hacs-updates).
 - The local copy has no `.storage/`, so UI-created entities, dashboards and the
   entity registry are only visible through the API or on the server.
 - `automations.yaml`, `scripts.yaml` and `scenes.yaml` are written by the UI.
