@@ -34,7 +34,7 @@ script:
             {% else %}16{% endif -%}
           has_early_loadshedding: >
             {%- set ns = namespace(has_morning_ls=false) -%}
-            {% set area_forecast = state_attr('sensor.load_shedding_area_capetown_6_durbanville','forecast') %}
+            {% set area_forecast = state_attr('sensor.load_shedding_area_za_wc_cpt_durbanville_tp61','forecast') %}
             {% if area_forecast and area_forecast|count > 0 %}
               {%- set current_hour = now().hour %}
               {%- for slot in area_forecast %}
